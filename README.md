@@ -323,6 +323,7 @@ can't see or drive. See
 | `~/.kittybrowser/keys` | Key bindings; `kb keys` shows the format and what's bound |
 | `KB_CHROME` | The browser to run, if kb doesn't find one |
 | `KB_CHROME_ARGS` | Extra flags for Chrome, separated by spaces |
+| `KB_EXTENSIONS` | Let the browser load extensions; by default kb turns them off, including ones synced to a signed-in profile |
 | `KB_TRANSFER=pty` | Always send frames through the terminal, never by file |
 | `KB_TRANSFER=png` | Through the terminal, and each frame whole as a PNG: for a terminal that shows kb's page broken over ssh |
 | `KB_FORCE` | Start without asking the terminal whether it draws kitty graphics |

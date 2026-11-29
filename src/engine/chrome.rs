@@ -274,6 +274,19 @@ fn is_local(url: &str) -> bool {
 /// The browser kb starts: KB_CHROME if set, else the first Chromium-based
 /// browser installed in the usual places. When there is none, the error
 /// says what to do.
+/// The flags that keep extensions out of kb's browser, unless the user
+/// asked for them (KB_EXTENSIONS). A profile signed in to the user's
+/// account (Edge signs in by itself) gets their extensions by sync, and
+/// they open pages of their own, which kb shows as windows: Raycast's,
+/// Superhuman's, a password manager's.
+fn extension_args(allowed: bool) -> &'static [&'static str] {
+    if allowed {
+        &[]
+    } else {
+        &["--disable-extensions"]
+    }
+}
+
 pub fn find_binary() -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(chrome) = std::env::var_os("KB_CHROME") {
@@ -508,6 +521,7 @@ impl Chrome {
             // Otherwise navigator.webdriver is true, which some sites take
             // as a robot and answer with a captcha.
             .arg("--disable-blink-features=AutomationControlled")
+            .args(extension_args(std::env::var_os("KB_EXTENSIONS").is_some()))
             .args(if devtools {
                 &["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"][..]
             } else {
@@ -1294,6 +1308,12 @@ impl Chrome {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn extensions_are_off_unless_asked_for() {
+        assert_eq!(super::extension_args(false), ["--disable-extensions"]);
+        assert!(super::extension_args(true).is_empty());
+    }
     #[test]
     fn client_hints_name_the_browser() {
         let hints = super::agent_metadata(
