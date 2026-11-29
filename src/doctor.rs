@@ -75,7 +75,17 @@ fn terminal_name_here() -> Option<String> {
 
 /// "Ghostty, kitty, WezTerm or Rex".
 fn terminal_list() -> String {
-    let names: Vec<&str> = TERMINALS.iter().map(|(name, _)| *name).collect();
+    list(TERMINALS.iter().map(|(name, _)| *name).collect())
+}
+
+/// The terminals kb draws kitty graphics in: not WezTerm, where it draws
+/// sixel.
+fn kitty_terminal_list() -> String {
+    list(TERMINALS.iter().map(|(name, _)| *name).filter(|name| *name != "WezTerm").collect())
+}
+
+/// Names as a sentence lists them: "a, b or c".
+fn list(names: Vec<&str>) -> String {
     match names.split_last() {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
@@ -179,12 +189,19 @@ pub fn run() -> i32 {
             "WezTerm draws kitty graphics and sixel: kb draws pages in sixel, as WezTerm draws kitty images \
              laid over each other wrong; Kitty graphics mode in the ⋮ menu tries them anyway",
         ),
-        (Some((_, Graphics::Sixel)), _) => report.ok(
+        (Some((_, Graphics::Sixel)), Some(name)) => report.ok(
+            "graphics",
+            &format!(
+                "{name} passes sixel on but not kitty graphics, so kb draws pages in sixel, whole each frame, \
+                 which is slower; for kitty graphics, run kb outside {name}"
+            ),
+        ),
+        (Some((_, Graphics::Sixel)), None) => report.ok(
             "graphics",
             &format!(
                 "the terminal draws sixel, not kitty graphics: kb draws pages in sixel, whole each frame, \
                  which is slower; {} draw kitty graphics",
-                terminal_list()
+                kitty_terminal_list()
             ),
         ),
         (Some((_, Graphics::Text)), Some(name)) => report.note(
@@ -300,6 +317,7 @@ mod tests {
         assert!(why_no_graphics(None, Some("Ghostty")).contains("and this terminal supports neither"));
         assert!(why_no_graphics(Some("Zellij"), Some("Ghostty")).contains("inside Zellij,"));
         assert_eq!(terminal_list(), "Ghostty, kitty, WezTerm or Rex");
+        assert_eq!(kitty_terminal_list(), "Ghostty, kitty or Rex");
     }
 
     #[test]
