@@ -59,17 +59,22 @@ Without Homebrew, see [Install](#install) for the install script and
 ## Requirements
 
 - **A terminal with the kitty graphics protocol:**
-  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty),
-  [WezTerm](https://wezterm.org) or [Rex](https://www.superlogical.com).
-  Terminal.app and iTerm2 don't support it, and kb doesn't work inside tmux,
-  screen or Zellij.
+  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty)
+  or [Rex](https://www.superlogical.com). Where a terminal draws sixel
+  instead (Windows Terminal, foot, xterm, mlterm), kb draws pages in sixel:
+  whole each frame, so slower, but still in pixels. In
+  [WezTerm](https://wezterm.org), which has both, kb uses sixel, because
+  WezTerm draws kitty images laid over each other wrong and slows down until
+  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. Inside
+  tmux, kb draws in sixel when the terminal has it and tmux passes it on.
+  Terminal.app, screen and Zellij get pages in characters (below).
 - **Chrome, Chromium, Edge or Brave**, installed where kb can find it, or
   named with `KB_CHROME`.
 - **Rust** (stable, from [rustup](https://rustup.rs)) only to build it from
   source; Homebrew and the install script use a prebuilt kb.
 
 `kb doctor` checks the first two. kb itself asks the terminal when it starts,
-and if it can't draw kitty graphics, says why and offers to draw pages in
+and if it draws neither kitty graphics nor sixel, says why and offers to draw pages in
 characters instead (ASCII mode): the page's text as text, set in the
 terminal's own type so that it wraps where the terminal would, and pictures
 in coloured blocks matched to Chrome's pixels a cell at a time; hovering a
@@ -140,8 +145,8 @@ cargo install --path .
 
 kb doesn't run natively on Windows: it needs a Unix terminal and Unix
 sockets. Use it inside WSL 2 with Chrome or Chromium installed on the Linux
-side, from a terminal with the kitty graphics protocol (WezTerm runs on
-Windows). This is untested.
+side, from a terminal with the kitty graphics protocol or sixel (Windows
+Terminal and WezTerm draw sixel). This is untested.
 
 ### Updating
 
@@ -327,6 +332,7 @@ can't see or drive. See
 | `KB_TRANSFER=pty` | Always send frames through the terminal, never by file |
 | `KB_TRANSFER=png` | Through the terminal, and each frame whole as a PNG: for a terminal that shows kb's page broken over ssh |
 | `KB_FORCE` | Start without asking the terminal whether it draws kitty graphics |
+| `KB_SIXEL` | Draw pages in sixel, as in a terminal without kitty graphics, without asking the terminal |
 | `KB_ASCII` | Draw pages in characters, as in a terminal without kitty graphics: the page's text as text, the rest in blocks; `KB_ASCII=letters` draws the rest in ASCII art, and `KB_ASCII=sextants` adds the finer 2 by 3 blocks where kb would leave them out |
 | `KB_ASCII_TYPE=off` | In ASCII mode, keep the page's own type instead of setting it in the terminal's |
 | `KB_HEADLESS_IDLE` | Seconds a headless kb (`kb --headless`) waits for a command before quitting by itself; default 600, and 0 for never |
@@ -344,10 +350,19 @@ kb's data folder, and prints what to fix.
   makes typing into kb quicker.
 - **"no Chrome, Chromium, Edge or Brave found":** install one, or set
   `KB_CHROME`.
-- **"doesn't support the kitty graphics protocol":** kb asks the terminal
-  when it starts, and stops if the answer is no, as in Terminal, iTerm2 or
-  VS Code's terminal, or inside tmux, screen or Zellij. Run it in Ghostty,
-  kitty, WezTerm or Rex.
+- **"supports neither":** kb asks the terminal when it starts, and where it
+  draws neither kitty graphics nor sixel, as in Terminal or inside screen
+  or Zellij, offers to draw pages in characters. For pixels, run it in
+  Ghostty, kitty, WezTerm or Rex.
+- **Pages are slow to draw:** the terminal draws sixel but not kitty
+  graphics, so each frame goes whole (`kb doctor` says which). A terminal
+  with kitty graphics sends only what changed.
+- **In WezTerm, icons or menus look broken:** that is kitty graphics mode,
+  which WezTerm doesn't fully support. Choose Exit kitty graphics mode in
+  the ⋮ menu to go back to sixel.
+- **Inside tmux, the page looks zoomed in and soft:** tmux made the pane
+  before it learned the terminal's cell size, and scales kb's images up to
+  fit. Open a new tmux window or pane and start kb there.
 - **Nothing is drawn, or escape codes appear:** the terminal didn't answer
   kb's question in time (over a very slow link, say), and doesn't support
   the protocol either.

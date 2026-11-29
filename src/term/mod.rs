@@ -6,6 +6,7 @@ pub mod graphics;
 pub mod input;
 pub mod layers;
 pub mod page;
+pub mod sixel;
 pub mod size;
 
 use std::io::{self, Write};
@@ -320,19 +321,57 @@ pub fn leave() {
     graphics::remove_frames();
 }
 
-/// Whether the terminal draws kitty graphics: `Some(false)` when it answered
-/// without them, `None` when it didn't answer within `limit` (a slow link,
-/// or a terminal that ignores the question), so the caller can go ahead. It
-/// asks about a one-pixel image and then for the terminal's attributes
-/// (DA1), which every terminal answers, in that order: a reply to the first
-/// that hasn't come by the second never will. Run it before `enter`, so the
-/// replies it reads aren't ones the app is waiting for.
+/// How a terminal draws pages, best first: kitty graphics, sixel images,
+/// or only characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Graphics {
+    Kitty,
+    Sixel,
+    Text,
+}
+
+/// Which ways of drawing images a terminal said it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Support {
+    pub kitty: bool,
+    pub sixel: bool,
+}
+
+impl Support {
+    /// How to draw pages here: kitty graphics where the terminal has them,
+    /// then sixel, then characters. Except in WezTerm, which has both but
+    /// draws a kitty image laid over another wrong (cut into pieces), and
+    /// slows with each one until it hangs; kb lays images over the page
+    /// all the time, so there sixel comes first.
+    pub fn best(self, wezterm: bool) -> Graphics {
+        match self {
+            Support { sixel: true, .. } if wezterm => Graphics::Sixel,
+            Support { kitty: true, .. } => Graphics::Kitty,
+            Support { sixel: true, .. } => Graphics::Sixel,
+            _ => Graphics::Text,
+        }
+    }
+}
+
+/// Whether kb runs in WezTerm itself (not in tmux inside it, which passes
+/// on only sixel).
+pub fn in_wezterm() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|name| name == "WezTerm")
+}
+
+/// What the terminal can draw, or `None` when it didn't answer within
+/// `limit` (a slow link, or a terminal that ignores the question), so the
+/// caller can go ahead. It asks about a one-pixel kitty image and then for
+/// the terminal's attributes (DA1), which every terminal answers, in that
+/// order: a reply to the first that hasn't come by the second never will,
+/// and the second says whether sixel is there. Run it before `enter`, so
+/// the replies it reads aren't ones the app is waiting for.
 ///
 /// Replies that come after `limit` wait for whatever reads the terminal
 /// next. In kb that is its own input reader, which ignores them, as long
 /// as nothing fails between this and `enter`; otherwise it is the shell,
 /// which reads them as typed text.
-pub fn draws_graphics(limit: std::time::Duration) -> Option<bool> {
+pub fn graphics(limit: std::time::Duration) -> Option<Support> {
     const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
     let mut answer = Vec::new();
     unsafe {
@@ -364,31 +403,32 @@ pub fn draws_graphics(limit: std::time::Duration) -> Option<bool> {
         libc::tcsetattr(0, libc::TCSANOW, &original);
     }
     let draws = graphics_answer(&answer);
-    if draws == Some(false) {
-        // Such a terminal shows the question as text: wipe its line.
+    if draws.is_some_and(|draws| !draws.kitty) {
+        // Such a terminal shows the kitty question as text: wipe its line.
         write(b"\r\x1b[2K");
     }
     draws
 }
 
-/// What the replies to `draws_graphics`'s questions say, once the answer to
-/// the second is in: an `ESC [ ?` whose digits and semicolons end in `c`.
-/// Other reports, such as a mode's state still queued from before, also
-/// start `ESC [ ?` but end otherwise.
-fn graphics_answer(replies: &[u8]) -> Option<bool> {
-    let attributes = (0..replies.len()).any(|start| {
-        let Some(rest) = replies[start..].strip_prefix(b"\x1b[?") else {
-            return false;
-        };
+/// What the replies to `graphics`'s questions say, once the answer to the
+/// second is in: an `ESC [ ?` whose digits and semicolons end in `c`, and
+/// among which a 4 means sixel. Other reports, such as a mode's state
+/// still queued from before, also start `ESC [ ?` but end otherwise.
+fn graphics_answer(replies: &[u8]) -> Option<Support> {
+    let attributes = (0..replies.len()).find_map(|start| {
+        let rest = replies[start..].strip_prefix(b"\x1b[?")?;
         let parameters = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
-        rest.get(parameters) == Some(&b'c')
-    });
-    attributes.then(|| replies.windows(8).any(|w| w == b"\x1b_Gi=31;"))
+        (rest.get(parameters) == Some(&b'c')).then(|| &rest[..parameters])
+    })?;
+    Some(Support {
+        kitty: replies.windows(8).any(|w| w == b"\x1b_Gi=31;"),
+        sixel: attributes.split(|b| *b == b';').any(|p| p == b"4"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{graphics_answer, io, printable, Write, Writer};
+    use super::{graphics_answer, io, printable, Graphics, Support, Write, Writer};
 
     #[test]
     fn page_text_cant_drive_the_terminal() {
@@ -409,20 +449,39 @@ mod tests {
 
     #[test]
     fn reads_whether_the_terminal_draws_graphics() {
-        assert_eq!(graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c"), Some(true));
+        let says = |kitty, sixel| Some(Support { kitty, sixel });
+        assert_eq!(graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c"), says(true, false));
         // Apple's Terminal: only the attributes.
-        assert_eq!(graphics_answer(b"\x1b[?1;2c"), Some(false));
+        assert_eq!(graphics_answer(b"\x1b[?1;2c"), says(false, false));
+        // Windows Terminal: no kitty reply, but a 4 among the attributes.
+        assert_eq!(graphics_answer(b"\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c"), says(false, true));
+        // WezTerm: both.
+        assert_eq!(graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?65;4;6;18;22c"), says(true, true));
+        // 42 and 14 aren't 4.
+        assert_eq!(graphics_answer(b"\x1b[?62;14;42c"), says(false, false));
         // Not finished yet, or nothing.
         assert_eq!(graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;2"), None);
         assert_eq!(graphics_answer(b""), None);
         // An error about the image still means the protocol is there.
-        assert_eq!(graphics_answer(b"\x1b_Gi=31;EINVAL:bad\x1b\\\x1b[?62c"), Some(true));
+        assert_eq!(graphics_answer(b"\x1b_Gi=31;EINVAL:bad\x1b\\\x1b[?62c"), says(true, false));
         // A report still queued from before isn't the attributes.
-        assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"), Some(true));
-        assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b[?1;2c"), Some(false));
+        assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"), says(true, false));
+        assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b[?1;2c"), says(false, false));
+        assert_eq!(graphics_answer(b"\x1b[?4;2$y\x1b[?1;2c"), says(false, false));
         assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b_Gi=31;OK\x1b\\"), None);
         // A key typed meanwhile, c included, doesn't end it either.
         assert_eq!(graphics_answer(b"\x1b[?62;2$yc"), None);
+    }
+
+    #[test]
+    fn kitty_first_except_in_wezterm() {
+        use Graphics::{Kitty, Sixel, Text};
+        let both = Support { kitty: true, sixel: true };
+        assert_eq!(both.best(false), Kitty);
+        assert_eq!(both.best(true), Sixel);
+        assert_eq!(Support { kitty: true, sixel: false }.best(true), Kitty);
+        assert_eq!(Support { kitty: false, sixel: true }.best(false), Sixel);
+        assert_eq!(Support::default().best(true), Text);
     }
 
     /// A terminal that reads only when told to.

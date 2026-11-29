@@ -10,6 +10,16 @@ Notable changes to kb. The format follows
   the user's account by itself and syncs their extensions into it, and
   those opened pages of their own (Raycast's, Superhuman's), which kb showed
   as extra windows. `KB_EXTENSIONS=1` lets them load.
+- kb draws pages in sixel where the terminal has sixel but not kitty
+  graphics (Windows Terminal, foot, xterm, mlterm), and inside tmux where
+  the terminal has it: each frame whole, so slower, but in pixels, with the
+  agent's pointer painted in. Kitty graphics still come first, and
+  characters last. `KB_SIXEL=1` draws in sixel anywhere it works. The
+  encoder started from the one in #34.
+- In WezTerm kb draws in sixel. WezTerm draws kitty images laid over each
+  other wrong (icons in fragments, menus see-through) and hung, in every
+  window, within seconds of an agent driving kb. Kitty graphics mode in the
+  ⋮ menu switches to kitty graphics anyway, with a warning.
 - kb runs in terminals without kitty graphics (Terminal.app, xterm, inside
   tmux), drawing each page in characters: the page's text as text, in its
   colours and wrapped where the page wraps it, and pictures in coloured
