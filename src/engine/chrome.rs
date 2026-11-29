@@ -271,9 +271,6 @@ fn is_local(url: &str) -> bool {
     }
 }
 
-/// The browser kb starts: KB_CHROME if set, else the first Chromium-based
-/// browser installed in the usual places. When there is none, the error
-/// says what to do.
 /// The flags that keep extensions out of kb's browser, unless the user
 /// asked for them (KB_EXTENSIONS). A profile signed in to the user's
 /// account (Edge signs in by itself) gets their extensions by sync, and
@@ -287,6 +284,9 @@ fn extension_args(allowed: bool) -> &'static [&'static str] {
     }
 }
 
+/// The browser kb starts: KB_CHROME if set, else the first Chromium-based
+/// browser installed in the usual places. When there is none, the error
+/// says what to do.
 pub fn find_binary() -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(chrome) = std::env::var_os("KB_CHROME") {
