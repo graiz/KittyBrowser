@@ -134,6 +134,9 @@ impl SixelPage {
         let above = if tmux { 0 } else { page_top };
         let drawn = if tmux { height.saturating_sub(cell.1) } else { height };
         let pointer = pointer.map(|(pixels, (x, y))| (pixels, (x, y - page_top as i64)));
+        if drawn == 0 {
+            return "nothing: under tmux, a page one row tall leaves no rows to draw".to_owned();
+        }
         let Some(image) = encode(pixels, width, height, drawn, above, pointer) else {
             return format!("nothing: a {width}x{height} sixel image is too large");
         };

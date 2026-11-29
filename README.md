@@ -65,7 +65,10 @@ Without Homebrew, see [Install](#install) for the install script and
   whole each frame, so slower, but still in pixels. In
   [WezTerm](https://wezterm.org), which has both, kb uses sixel, because
   WezTerm draws kitty images laid over each other wrong and slows down until
-  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. Inside
+  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. kb knows
+  WezTerm by `TERM_PROGRAM`, which ssh doesn't pass on: over ssh, start kb
+  with `KB_SIXEL=1` (and `KB_FORCE`, which means kitty graphics, isn't for
+  WezTerm). Inside
   tmux, kb draws in sixel when the terminal has it and tmux passes it on.
   Terminal.app, screen and Zellij get pages in characters (below).
 - **Chrome, Chromium, Edge or Brave**, installed where kb can find it, or

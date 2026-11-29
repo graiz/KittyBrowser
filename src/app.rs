@@ -366,8 +366,6 @@ const TEXT_AFTER_INPUT: Duration = Duration::from_secs(1);
 const TEXT_SCROLL_WAIT: Duration = Duration::from_millis(120);
 const TEXT_WAIT: Duration = Duration::from_secs(2);
 
-/// Append a line to the file named by KB_LOG, if set. For diagnosing
-/// terminals: what size was detected, what frames arrived, where clicks went.
 /// Whether box `over` covers all of `rect`.
 fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
     over.col <= rect.col
@@ -376,6 +374,8 @@ fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
         && rect.row + rect.height <= over.row + over.height
 }
 
+/// Append a line to the file named by KB_LOG, if set. For diagnosing
+/// terminals: what size was detected, what frames arrived, where clicks went.
 fn log(line: std::fmt::Arguments) {
     static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
     let file = FILE.get_or_init(|| {
@@ -2422,8 +2422,12 @@ impl App {
             if !drawable {
                 // Nothing to paint it into; the next frame is drawn without it.
                 cursor.unpaint();
-            } else if (shows && moved) || (!shows && cursor.shown()) {
+            } else if ((shows && moved) || (!shows && cursor.shown())) && term::reached(self.drawn_mark) {
+                // Like a frame from Chrome, only once the terminal has taken
+                // the last one: over a slow link, moves would otherwise pile
+                // up whole frames in the writer.
                 self.draw(true);
+                self.drawn_mark = term::mark();
             }
             return;
         }
