@@ -9,7 +9,7 @@ keys, mouse, replies           DevTools messages
 terminal ──────────► app ◄────────────────── Chrome
    ▲                  │   navigate, resize, input
    │                  └────────────────────► Chrome
-   └── top bar (text) + page (kitty graphics) ◄── app
+   └── top bar (text) + page (kitty graphics, or sixel) ◄── app
 ```
 
 Three threads. One reads the terminal and decodes it into events; one reads
@@ -759,8 +759,8 @@ cause of the clicks that don't arrive.
 - Should instances share one Chrome, so they share logins?
 - Does replacing the image by id flicker in any terminal?
 - Is a persistent background Chrome acceptable, to hide its startup cost?
-- Over ssh, layers have been checked in Ghostty and Rex. Do kitty and
-  WezTerm keep images after their last placement is deleted, as layers
-  expect?
+- Over ssh, layers have been checked in Ghostty and Rex. Does kitty keep
+  images after their last placement is deleted, as layers expect? (WezTerm
+  can't take layers at all, and gets sixel: see "Sixel" and issue #37.)
 - What does "super fast" mean in numbers? Proposed: under 300 ms to first
   paint with a warm engine, under 30 ms from scroll key to new frame.

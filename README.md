@@ -14,8 +14,9 @@
 A real web browser in a terminal pane. kb drives headless Chrome and draws
 each page as pixels with the
 [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
-so you see the actual layout, fonts and images, not a text approximation, and
-you can click, scroll, type, find, zoom and copy in it.
+or with sixel where the terminal has that instead, so you see the actual
+layout, fonts and images, not a text approximation, and you can click,
+scroll, type, find, zoom and copy in it.
 
 <p align="center">
   <img src="assets/demo.gif" alt="In Ghostty, typing kb https://news.ycombinator.com/ opens Hacker News in the pane; splitting the window opens the kittybrowser GitHub page and a Wikipedia article beside it" width="800">
@@ -32,9 +33,9 @@ kb ctl check                    # from another pane: is the page healthy?
 kb skill install                # teach Claude Code (or any agent with skills) to use it
 ```
 
-**Status:** early but usable, version 0.2. Used daily on macOS in Rex and
-Ghostty; it should work in kitty and WezTerm, and it builds on Linux, but
-those haven't been tested yet. Reports are welcome, and if kb is useful to
+**Status:** early but usable, version 0.3. Used daily on macOS in Rex and
+Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
+work in kitty, and it builds on Linux, but those haven't been tested yet. Reports are welcome, and if kb is useful to
 you, a star helps other people find it.
 
 ## Quick start

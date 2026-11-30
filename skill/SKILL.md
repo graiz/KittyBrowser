@@ -59,8 +59,9 @@ it. If it has no such command, ask the user to open a pane and run `kb URL`.
 Then take the id of the kb `kb list` didn't show before, and check
 `kb ctl -i ID status` shows your page, in case someone else's started at the
 same time. `kb list` prints one kb a line, tab-separated: number, page,
-pane, id. (tmux, screen and Zellij can't show kb's images: open it in a pane
-of the terminal itself.)
+pane, id. (screen and Zellij can't show kb's images, and tmux shows them
+only as sixel, slower, where the terminal has sixel: open kb in a pane of
+the terminal itself.)
 
 Each shell command starts afresh, so write the id (and pane) into every
 later command: `kb ctl -i 3-a7f2 open URL`. Below, `ID` stands for it, and
