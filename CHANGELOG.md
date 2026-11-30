@@ -6,6 +6,10 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- kb's browser no longer loads extensions. Edge signs kb's profile in to
+  the user's account by itself and syncs their extensions into it, and
+  those opened pages of their own (Raycast's, Superhuman's), which kb showed
+  as extra windows. `KB_EXTENSIONS=1` lets them load.
 - kb runs in terminals without kitty graphics (Terminal.app, xterm, inside
   tmux), drawing each page in characters: the page's text as text, in its
   colours and wrapped where the page wraps it, and pictures in coloured
