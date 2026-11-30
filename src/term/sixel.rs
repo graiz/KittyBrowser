@@ -6,6 +6,7 @@
 //! mode can't. The encoder started as the one in pull request #34.
 
 use super::graphics::{self, Pixels};
+use crate::ui::Rect;
 use std::fmt::Write;
 
 /// At most this many colours a frame, chosen for it. The last index is
@@ -102,7 +103,8 @@ impl SixelPage {
     /// left. Sixel display mode puts the image at the top left without
     /// scrolling the screen, even when it reaches the bottom row, so the rows
     /// above the page are part of it, left clear for the bar drawn over
-    /// them. Returns what was drawn, for the log.
+    /// them. Under tmux, the page is left out under `holes`, the boxes drawn
+    /// over it. Returns what was drawn, for the log.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -114,6 +116,7 @@ impl SixelPage {
         cell: (u32, u32),
         top: u16,
         pointer: Option<(&Pixels, (i64, i64))>,
+        holes: &[Rect],
     ) -> String {
         if self.decoded.as_ref().is_none_or(|(seen, _)| *seen != frame) {
             self.decoded = crate::base64::decode(png)
@@ -124,32 +127,48 @@ impl SixelPage {
             return "nothing: the frame didn't decode".to_owned();
         };
         let (width, height) = (cols as u32 * cell.0, rows as u32 * cell.1);
-        // tmux has no display mode: it puts every image at the cursor, so
-        // the page alone is placed at its row. It also keeps a row free below
-        // each image, scrolling the pane to make one, and then deletes the
-        // image when the bar is drawn over it; so there the page's last row
-        // is left out.
-        let tmux = std::env::var_os("TMUX").is_some();
         let page_top = (top.saturating_sub(1)) as u32 * cell.1;
-        let above = if tmux { 0 } else { page_top };
-        let drawn = if tmux { height.saturating_sub(cell.1) } else { height };
         let pointer = pointer.map(|(pixels, (x, y))| (pixels, (x, y - page_top as i64)));
-        if drawn == 0 {
-            return "nothing: under tmux, a page one row tall leaves no rows to draw".to_owned();
+        if width == 0 || height == 0 {
+            return "nothing: the pane has no pixels to draw in".to_owned();
         }
-        let Some(image) = encode(pixels, width, height, drawn, above, pointer) else {
-            return format!("nothing: a {width}x{height} sixel image is too large");
-        };
-        if tmux {
-            out.extend_from_slice(format!("\x1b7\x1b[{top};1H").as_bytes());
-            out.extend_from_slice(&image);
-            out.extend_from_slice(b"\x1b8");
-        } else {
+        if std::env::var_os("TMUX").is_none() {
+            let whole = Area { x: 0, y: 0, width, height };
+            let Some(image) = encode(pixels, (width, height), whole, page_top, pointer) else {
+                return format!("nothing: a {width}x{height} sixel image is too large");
+            };
             out.extend_from_slice(b"\x1b7\x1b[?80h");
             out.extend_from_slice(&image);
             out.extend_from_slice(b"\x1b[?80l\x1b8");
+            return format!("{width}x{height} as sixel, {} bytes", image.len());
         }
-        format!("{width}x{height} as sixel, {} bytes", image.len())
+        // tmux has no display mode: it puts every image at the cursor, so
+        // each image is placed where it goes. It deletes an image when text
+        // is written over any of it, so the page is drawn in pieces around
+        // the boxes over it. And it keeps a row free below each image,
+        // scrolling the pane to make one, so the page's last row is left out.
+        let page = Rect { col: 1, row: top, width: cols, height: rows.saturating_sub(1) };
+        let mut sent = 0;
+        let mut drawn = 0;
+        for piece in pieces(page, holes) {
+            let area = Area {
+                x: (piece.col - 1) as u32 * cell.0,
+                y: (piece.row - top) as u32 * cell.1,
+                width: piece.width as u32 * cell.0,
+                height: piece.height as u32 * cell.1,
+            };
+            if let Some(image) = encode(pixels, (width, height), area, 0, pointer) {
+                out.extend_from_slice(format!("\x1b7\x1b[{};{}H", piece.row, piece.col).as_bytes());
+                out.extend_from_slice(&image);
+                out.extend_from_slice(b"\x1b8");
+                sent += image.len();
+                drawn += 1;
+            }
+        }
+        if drawn == 0 {
+            return "nothing: no rows of the page left to draw".to_owned();
+        }
+        format!("{width}x{height} as sixel in {drawn} piece(s) for tmux, {sent} bytes")
     }
 
     /// The screen was cleared: nothing kept is known to be on it, and the
@@ -159,39 +178,76 @@ impl SixelPage {
     }
 }
 
-/// `pixels` scaled to `width` by `height`, nearest pixel, as a sixel image
-/// of its top `drawn` rows below `above` clear ones, with `over` (pixels
-/// with alpha, and where their top left goes on the page) painted on top.
-/// None for a size no terminal would take.
-fn encode(
-    pixels: &Pixels,
+/// A rectangle of the page, in pixels from its top left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Area {
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
-    drawn: u32,
+}
+
+/// The bands of `page`'s rows (in cells) that none of `holes` reaches:
+/// tmux deletes an image when text is written on any row it covers, beside
+/// it too, so on a box's rows the page can't be shown at all.
+fn pieces(page: Rect, holes: &[Rect]) -> Vec<Rect> {
+    let (left, right) = (page.col, page.col + page.width);
+    let (top, bottom) = (page.row, page.row + page.height);
+    // The holes, cut to the page.
+    let holes: Vec<(u16, u16, u16, u16)> = holes
+        .iter()
+        .map(|h| (h.col.max(left), (h.col + h.width).min(right), h.row.max(top), (h.row + h.height).min(bottom)))
+        .filter(|(l, r, t, b)| l < r && t < b)
+        .collect();
+    let mut edges: Vec<u16> = vec![top, bottom];
+    edges.extend(holes.iter().flat_map(|(_, _, t, b)| [*t, *b]));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut pieces = Vec::new();
+    for band in edges.windows(2) {
+        let (from, to) = (band[0], band[1]);
+        if !holes.iter().any(|(_, _, t, b)| *t <= from && to <= *b) {
+            pieces.push(Rect { col: left, row: from, width: right - left, height: to - from });
+        }
+    }
+    pieces
+}
+
+/// `pixels` scaled to `page` (width by height), nearest pixel, as a sixel
+/// image of the `area` of it below `above` clear rows, with `over` (pixels
+/// with alpha, and where their top left goes on the page) painted on top.
+/// None for a size no terminal would take, or an area off the page.
+fn encode(
+    pixels: &Pixels,
+    page: (u32, u32),
+    area: Area,
     above: u32,
     over: Option<(&Pixels, (i64, i64))>,
 ) -> Option<Vec<u8>> {
     let channels = if pixels.alpha { 4 } else { 3 };
-    let drawn = drawn.min(height);
-    let total = drawn.checked_add(above)?;
+    let (page_w, page_h) = page;
+    let total = area.height.checked_add(above)?;
     let wide = pixels.width as usize * channels;
-    if width == 0 || drawn == 0 || pixels.width == 0 || pixels.height == 0 || width > 16_384 || total > 16_384 {
+    let inside = area.x.checked_add(area.width)? <= page_w && area.y.checked_add(area.height)? <= page_h;
+    if !inside || area.width == 0 || area.height == 0 || pixels.width == 0 || pixels.height == 0 {
         return None;
     }
-    if pixels.data.len() < wide * pixels.height as usize {
+    if area.width > 16_384 || total > 16_384 || pixels.data.len() < wide * pixels.height as usize {
         return None;
     }
-    let (width, total) = (width as usize, total as usize);
+    let (width, total) = (area.width as usize, total as usize);
 
     // Each pixel's colour, laid on black where it is see-through, counted
     // for the palette.
-    let mut colours = vec![0u16; width * drawn as usize];
+    let mut colours = vec![0u16; width * area.height as usize];
     let mut counts = vec![0u32; 1 << 15];
     let mut sums = vec![[0u64; 3]; 1 << 15];
-    for y in 0..drawn as usize {
-        let from = y * pixels.height as usize / height as usize * wide;
-        for x in 0..width {
-            let at = from + x * pixels.width as usize / width * channels;
+    for row in 0..area.height as usize {
+        let y = area.y as usize + row;
+        let from = y * pixels.height as usize / page_h as usize * wide;
+        for column in 0..width {
+            let x = area.x as usize + column;
+            let at = from + x * pixels.width as usize / page_w as usize * channels;
             let alpha = if pixels.alpha { pixels.data[at + 3] as u32 } else { 255 };
             let mut rgb: [u8; 3] = std::array::from_fn(|c| (pixels.data[at + c] as u32 * alpha / 255) as u8);
             if let Some((over, (left, top))) = over {
@@ -205,7 +261,7 @@ fn encode(
                 }
             }
             let bin = bin(rgb);
-            colours[y * width + x] = bin as u16;
+            colours[row * width + column] = bin as u16;
             counts[bin] += 1;
             for c in 0..3 {
                 sums[bin][c] += rgb[c] as u64;
@@ -284,7 +340,8 @@ mod tests {
     use super::*;
 
     fn image(pixels: &Pixels, width: u32, height: u32, above: u32) -> String {
-        String::from_utf8(encode(pixels, width, height, height, above, None).unwrap()).unwrap()
+        String::from_utf8(encode(pixels, (width, height), Area { x: 0, y: 0, width, height }, above, None).unwrap())
+            .unwrap()
     }
 
     /// The palette entries in an image, by index, in percent.
@@ -354,7 +411,9 @@ mod tests {
         // Four rows, black, white, black, white; the top three drawn.
         let data = [[0, 0, 0], [255; 3], [0, 0, 0], [255; 3]].concat();
         let pixels = Pixels { width: 1, height: 4, alpha: false, data };
-        let out = String::from_utf8(encode(&pixels, 1, 4, 3, 0, None).unwrap()).unwrap();
+        let out =
+            String::from_utf8(encode(&pixels, (1, 4), Area { x: 0, y: 0, width: 1, height: 3 }, 0, None).unwrap())
+                .unwrap();
         assert!(out.contains("\"1;1;1;3"), "{out:?}");
         // Black in rows 0 and 2 (bits 1 + 4), white in row 1; row 3 is gone.
         assert!(out.contains("#0D$#1A\x1b"), "{out:?}");
@@ -367,7 +426,10 @@ mod tests {
         let white = Pixels { width: 4, height: 1, alpha: false, data: vec![255; 12] };
         let red = |a| Pixels { width: 1, height: 1, alpha: true, data: vec![255, 0, 0, a] };
         let solid = red(255);
-        let out = String::from_utf8(encode(&white, 4, 1, 1, 0, Some((&solid, (1, 0)))).unwrap()).unwrap();
+        let out = String::from_utf8(
+            encode(&white, (4, 1), Area { x: 0, y: 0, width: 4, height: 1 }, 0, Some((&solid, (1, 0)))).unwrap(),
+        )
+        .unwrap();
         let colours = |out: &str| {
             let mut found: Vec<String> = entries(out).iter().map(|e| e.split_once(';').unwrap().1.to_owned()).collect();
             found.sort();
@@ -375,23 +437,68 @@ mod tests {
         };
         assert_eq!(colours(&out), ["2;100;0;0", "2;100;100;100"], "{out:?}");
         // Off the page, it is left out.
-        let away = String::from_utf8(encode(&white, 4, 1, 1, 0, Some((&solid, (9, 0)))).unwrap()).unwrap();
+        let away = String::from_utf8(
+            encode(&white, (4, 1), Area { x: 0, y: 0, width: 4, height: 1 }, 0, Some((&solid, (9, 0)))).unwrap(),
+        )
+        .unwrap();
         assert_eq!(entries(&away).len(), 1, "{away:?}");
         let half = red(128);
-        let out = String::from_utf8(encode(&white, 4, 1, 1, 0, Some((&half, (3, 0)))).unwrap()).unwrap();
+        let out = String::from_utf8(
+            encode(&white, (4, 1), Area { x: 0, y: 0, width: 4, height: 1 }, 0, Some((&half, (3, 0)))).unwrap(),
+        )
+        .unwrap();
         assert!(entries(&out).iter().any(|entry| entry.ends_with(";2;100;50;50")), "{out:?}");
+    }
+
+    #[test]
+    fn an_area_is_cut_from_the_page_where_it_is() {
+        // Black, black, white, white; the right half alone is all white.
+        let data = [[0, 0, 0], [0, 0, 0], [255; 3], [255; 3]].concat();
+        let pixels = Pixels { width: 4, height: 1, alpha: false, data };
+        let right = Area { x: 2, y: 0, width: 2, height: 1 };
+        let out = String::from_utf8(encode(&pixels, (4, 1), right, 0, None).unwrap()).unwrap();
+        assert!(out.starts_with("\x1bP0;1q\"1;1;2;1#0;2;100;100;100"), "{out:?}");
+        // A pointer at x 2 of the page is at the start of this area.
+        let red = Pixels { width: 1, height: 1, alpha: true, data: vec![255, 0, 0, 255] };
+        let out = String::from_utf8(encode(&pixels, (4, 1), right, 0, Some((&red, (2, 0)))).unwrap()).unwrap();
+        assert!(entries(&out).iter().any(|entry| entry.ends_with(";2;100;0;0")), "{out:?}");
+    }
+
+    #[test]
+    fn the_page_is_cut_into_bands_clear_of_the_boxes() {
+        let rect = |col, row, width, height| Rect { col, row, width, height };
+        let page = rect(1, 2, 80, 20);
+        // No boxes: the page whole.
+        assert_eq!(pieces(page, &[]), [page]);
+        // A box in the middle: the band above and the band below; not its
+        // rows, which tmux clears of images when the box is written.
+        let help = rect(21, 6, 40, 10);
+        assert_eq!(pieces(page, &[help]), [rect(1, 2, 80, 4), rect(1, 16, 80, 6)]);
+        // A menu from the bar down, partly off the page: cut to it.
+        let menu = rect(60, 1, 30, 8);
+        assert_eq!(pieces(page, &[menu]), [rect(1, 9, 80, 13)]);
+        // Boxes whose rows overlap, and one further down: the gaps.
+        let (a, b, c) = (rect(1, 3, 10, 4), rect(71, 5, 10, 4), rect(71, 12, 10, 2));
+        assert_eq!(pieces(page, &[a, b, c]), [rect(1, 2, 80, 1), rect(1, 9, 80, 3), rect(1, 14, 80, 8)]);
+        // A box over the whole page leaves nothing.
+        assert!(pieces(page, &[rect(1, 1, 80, 24)]).is_empty());
     }
 
     #[test]
     fn refuses_what_cant_be_drawn() {
         let empty = Pixels { width: 1, height: 1, alpha: false, data: vec![] };
-        assert!(encode(&empty, 1, 1, 1, 0, None).is_none());
+        assert!(encode(&empty, (1, 1), Area { x: 0, y: 0, width: 1, height: 1 }, 0, None).is_none());
         let one = Pixels { width: 1, height: 1, alpha: false, data: vec![0; 3] };
-        assert!(encode(&one, 0, 1, 1, 0, None).is_none());
-        assert!(encode(&one, 1, 1, 1, u32::MAX, None).is_none());
-        assert!(encode(&one, 20_000, 1, 1, 0, None).is_none());
+        assert!(encode(&one, (0, 1), Area { x: 0, y: 0, width: 0, height: 1 }, 0, None).is_none());
+        assert!(encode(&one, (1, 1), Area { x: 0, y: 0, width: 1, height: 1 }, u32::MAX, None).is_none());
+        assert!(encode(&one, (20_000, 1), Area { x: 0, y: 0, width: 20_000, height: 1 }, 0, None).is_none());
         let mut out = Vec::new();
-        assert!(SixelPage::default().draw(&mut out, "not base64!", 1, 2, 2, (8, 16), 2, None).starts_with("nothing"));
+        assert!(SixelPage::default()
+            .draw(&mut out, "not base64!", 1, 2, 2, (8, 16), 2, None, &[])
+            .starts_with("nothing"));
+        // An area off the page.
+        let off = Area { x: 1, y: 0, width: 1, height: 1 };
+        assert!(encode(&one, (1, 1), off, 0, None).is_none());
         assert!(out.is_empty());
     }
 }

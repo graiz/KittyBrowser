@@ -366,6 +366,20 @@ const TEXT_AFTER_INPUT: Duration = Duration::from_secs(1);
 const TEXT_SCROLL_WAIT: Duration = Duration::from_millis(120);
 const TEXT_WAIT: Duration = Duration::from_secs(2);
 
+/// What to take the terminal to draw: kitty graphics with KB_FORCE, sixel
+/// with KB_SIXEL (neither asks), or what it answers; one that doesn't
+/// answer is taken to draw kitty graphics.
+fn choose_support(force: bool, sixel: bool, ask: impl FnOnce() -> Option<Support>) -> Support {
+    let kitty = Support { kitty: true, sixel: false };
+    if force {
+        kitty
+    } else if sixel {
+        Support { kitty: false, sixel: true }
+    } else {
+        ask().unwrap_or(kitty)
+    }
+}
+
 /// Whether box `over` covers all of `rect`.
 fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
     over.col <= rect.col
@@ -446,6 +460,8 @@ struct App {
     /// since the frame: blanking them wiped the page's pixels there too, so
     /// where no box covers them any more, the frame is drawn again.
     uncovered: std::cell::RefCell<Vec<ui::Rect>>,
+    /// Under tmux, the boxes the last sixel frame was drawn around.
+    sixel_holes: Vec<ui::Rect>,
     /// The page drawn in characters in place of the image: in a terminal
     /// that can't draw images, with KB_ASCII, or after about:ascii.
     ascii: Option<AsciiPage>,
@@ -594,14 +610,10 @@ pub fn run(options: Options) -> Result<(), String> {
     // WezTerm), then sixel, then (if the user says so, or asked for it with
     // KB_ASCII) the page in characters. One that doesn't answer is taken to
     // draw kitty graphics.
-    // KB_FORCE and KB_SIXEL skip the question.
-    let support = if std::env::var_os("KB_FORCE").is_some() {
-        Support { kitty: true, sixel: false }
-    } else if std::env::var_os("KB_SIXEL").is_some() {
-        Support { kitty: false, sixel: true }
-    } else {
-        term::graphics(crate::doctor::ASK_KB).unwrap_or(Support { kitty: true, sixel: false })
-    };
+    let support =
+        choose_support(std::env::var_os("KB_FORCE").is_some(), std::env::var_os("KB_SIXEL").is_some(), || {
+            term::graphics(crate::doctor::ASK_KB)
+        });
     let drawing = support.best(term::in_wezterm());
     if drawing == Graphics::Text && std::env::var_os("KB_ASCII").is_none() && !crate::doctor::ask_for_ascii() {
         claim.socket.remove();
@@ -727,6 +739,7 @@ fn browse(
         // WezTerm shell inherits TERM_PROGRAM.
         wezterm: support.kitty && support.sixel && term::in_wezterm(),
         uncovered: Default::default(),
+        sixel_holes: Vec::new(),
         ascii,
         frame_scroll: (0.0, 0.0),
         frame_at: Instant::now(),
@@ -837,6 +850,10 @@ fn browse(
         }
         if app.agent_last.is_some() {
             wait = wait.min(cursor::FRAME_GAP);
+        }
+        // A drawing held back for the terminal goes as soon as it can.
+        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
+            wait = Duration::ZERO;
         }
         match rx.recv_timeout(wait) {
             Ok(message) => messages.push(message),
@@ -1724,7 +1741,7 @@ impl App {
             term::write(&out);
         }
         if self.sixel_wiped() {
-            self.draw(true);
+            self.undrawn.frame = true;
         }
     }
 
@@ -1814,6 +1831,13 @@ impl App {
             let drawn = match (&mut self.ascii, &mut self.sixel) {
                 (Some(ascii), _) => ascii.draw(&mut out, png, cols, rows, 2, self.frame_scroll),
                 (None, Some(sixel)) => {
+                    // Under tmux the page is drawn around the boxes, which
+                    // would delete it when drawn again over it.
+                    let holes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+                        .into_iter()
+                        .flatten()
+                        .chain(self.modal_rects.iter().copied())
+                        .collect();
                     // The image is drawn over every box; they are drawn
                     // again on it below, with nothing to give back.
                     self.help_rect = None;
@@ -1821,7 +1845,9 @@ impl App {
                     self.tip_rect = None;
                     self.modal_rects.clear();
                     self.uncovered.borrow_mut().clear();
-                    sixel.draw(&mut out, png, self.frames, cols, rows, cell, 2, pointer)
+                    let drawn = sixel.draw(&mut out, png, self.frames, cols, rows, cell, 2, pointer, &holes);
+                    self.sixel_holes = holes;
+                    drawn
                 }
                 (None, None) => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
             };
@@ -1848,10 +1874,31 @@ impl App {
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
         }
-        // A box that closed took the sixel pixels under it with it.
-        if self.sixel_wiped() {
-            self.draw(true);
+        // A box that closed took the sixel pixels under it with it; and
+        // under tmux, a box that opened or moved over the page deleted it.
+        // The frame is drawn again as the main loop draws Chrome's, once the
+        // terminal has taken what was written.
+        if self.sixel_wiped() || self.sixel_holes_moved() {
+            self.undrawn.frame = true;
         }
+    }
+
+    /// Under tmux, whether the boxes over the page aren't the ones the last
+    /// sixel frame was drawn around.
+    fn sixel_holes_moved(&self) -> bool {
+        if self.sixel.is_none() || self.ascii.is_some() || std::env::var_os("TMUX").is_none() {
+            return false;
+        }
+        let mut boxes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+            .into_iter()
+            .flatten()
+            .chain(self.modal_rects.iter().copied())
+            .collect();
+        let mut holes = self.sixel_holes.clone();
+        let key = |r: &ui::Rect| (r.row, r.col, r.width, r.height);
+        boxes.sort_by_key(key);
+        holes.sort_by_key(key);
+        boxes != holes && self.frame.is_some() && (self.splash.is_none() || self.committed)
     }
 
     /// In sixel, whether cells were blanked that no box covers now, so the
@@ -2904,6 +2951,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_and_sixel_skip_the_question_and_no_answer_means_kitty() {
+        let both = Support { kitty: true, sixel: true };
+        let never = || -> Option<Support> { panic!("asked") };
+        assert_eq!(choose_support(true, true, never), Support { kitty: true, sixel: false });
+        assert_eq!(choose_support(false, true, never), Support { kitty: false, sixel: true });
+        assert_eq!(choose_support(false, false, || Some(both)), both);
+        assert_eq!(choose_support(false, false, || None), Support { kitty: true, sixel: false });
+    }
 
     #[test]
     fn a_box_drawn_again_covers_what_it_blanked_and_a_smaller_one_doesnt() {

@@ -402,12 +402,35 @@ pub fn graphics(limit: std::time::Duration) -> Option<Support> {
         }
         libc::tcsetattr(0, libc::TCSANOW, &original);
     }
-    let draws = graphics_answer(&answer);
+    let mut draws = graphics_answer(&answer);
+    // tmux answers the question itself, with sixel whether or not the
+    // terminal it runs in has it; tmux's list of what that terminal can do
+    // says.
+    if let Some(support) = draws.as_mut().filter(|support| support.sixel) {
+        if std::env::var_os("TMUX").is_some() {
+            support.sixel = tmux_features().is_some_and(|features| has_feature(&features, "sixel"));
+        }
+    }
     if draws.is_some_and(|draws| !draws.kitty) {
         // Such a terminal shows the kitty question as text: wipe its line.
         write(b"\r\x1b[2K");
     }
     draws
+}
+
+/// What tmux says the terminal it is attached to can do, as a comma list.
+fn tmux_features() -> Option<String> {
+    let out = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "#{client_termfeatures}"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a comma list of tmux's terminal features has `feature`.
+fn has_feature(features: &str, feature: &str) -> bool {
+    features.trim().split(',').any(|f| f == feature)
 }
 
 /// What the replies to `graphics`'s questions say, once the answer to the
@@ -471,6 +494,14 @@ mod tests {
         assert_eq!(graphics_answer(b"\x1b[?2026;2$y\x1b_Gi=31;OK\x1b\\"), None);
         // A key typed meanwhile, c included, doesn't end it either.
         assert_eq!(graphics_answer(b"\x1b[?62;2$yc"), None);
+    }
+
+    #[test]
+    fn tmux_passes_sixel_on_only_when_the_terminal_has_it() {
+        assert!(super::has_feature("256,bpaste,clipboard,RGB,sixel,sync,title\n", "sixel"));
+        assert!(!super::has_feature("bpaste,ccolour,clipboard,cstyle,focus,RGB,sync,title", "sixel"));
+        assert!(!super::has_feature("", "sixel"));
+        assert!(!super::has_feature("sixels", "sixel"));
     }
 
     #[test]

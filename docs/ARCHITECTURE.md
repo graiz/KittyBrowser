@@ -81,12 +81,17 @@ kitty graphics; in WezTerm it first asks, in kb's own dialog, and then
 sends whole frames only, with the pointer hidden.
 
 Inside tmux (`TMUX` set), which passes sixel on when the terminal has it,
-two things differ. tmux has no display mode and puts an image at the cursor,
-so the cursor is moved to the page's first row and the bar's rows aren't
-part of the image. And tmux keeps a row free below every image, scrolling
-the pane to make one; the image then sits under the bar, and tmux deletes an
-image when text is written over it. So under tmux the page's last row of
-cells is left out of the image (cropped, not squeezed). tmux sizes images
+things differ. tmux answers the question about sixel itself, yes whether
+or not the terminal it runs in has it, so kb also asks tmux
+(`#{client_termfeatures}`) and takes sixel only if that lists it. tmux has
+no display mode and puts an image at the cursor, so each image is placed
+where it goes and the bar's rows aren't part of it. It deletes an image
+when text is written on any row the image covers, beside it too, so with a
+box open the page is drawn as bands of the rows no box is on (`pieces`),
+and drawn again when a box opens, closes or moves; on a box's rows only
+the box shows. And tmux keeps a row free below every image, scrolling the
+pane to make one, which would put the image under the bar; so the page's
+last row of cells is left out (cropped, not squeezed). tmux sizes images
 by its own idea of the pane's cell and scales them to the terminal's, and
 a pane made before tmux heard the terminal's cell size keeps 8 by 16; kb
 draws by the cell tmux reports, so the page fits, enlarged.
