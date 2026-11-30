@@ -43,7 +43,7 @@ src/secrets.rs         which files look like keys or passwords, kept from pages
 src/splash.rs          the logo shown until the first page (assets/logo.svg)
 src/engine/cdp.rs      DevTools protocol over Chrome's debugging pipe
 src/engine/chrome.rs   starts Chrome; commands to the page, events from it
-src/term/              raw mode, input decoding, pane size, kitty graphics
+src/term/              raw mode, input decoding, pane size, kitty graphics, sixel
 src/control.rs         the socket that kb ctl and the MCP server talk to; instances
 src/commands.rs        the agent commands: one table drives kb ctl, its help and MCP
 src/devtools.rs        carries the agent commands out, and the page-side scripts
