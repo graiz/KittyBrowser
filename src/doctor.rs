@@ -6,6 +6,7 @@
 //! only show a blank pane or stray escape codes then, so this names the
 //! cause before the user has to guess.
 
+use crate::term::Graphics;
 use std::time::Duration;
 
 /// The terminals kb is known to draw in, and where to get them.
@@ -74,7 +75,17 @@ fn terminal_name_here() -> Option<String> {
 
 /// "Ghostty, kitty, WezTerm or Rex".
 fn terminal_list() -> String {
-    let names: Vec<&str> = TERMINALS.iter().map(|(name, _)| *name).collect();
+    list(TERMINALS.iter().map(|(name, _)| *name).collect())
+}
+
+/// The terminals kb draws kitty graphics in: not WezTerm, where it draws
+/// sixel.
+fn kitty_terminal_list() -> String {
+    list(TERMINALS.iter().map(|(name, _)| *name).filter(|name| *name != "WezTerm").collect())
+}
+
+/// Names as a sentence lists them: "a, b or c".
+fn list(names: Vec<&str>) -> String {
     match names.split_last() {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
@@ -88,13 +99,13 @@ fn why_no_graphics(multiplexer: Option<&str>, terminal: Option<&str>) -> String 
     if let Some(name) = multiplexer {
         return format!(
             "kb is running inside {name}, which doesn't pass the kitty graphics\n\
-             protocol on to your terminal. Run kb outside {name}, in one of these:"
+             protocol or sixel on to your terminal. Run kb outside {name}, in one of these:"
         );
     }
     let this = terminal.filter(|name| !TERMINALS.iter().any(|(known, _)| known == name)).unwrap_or("this terminal");
     format!(
         "kb draws real web pages in your terminal, pixel for pixel, using the\n\
-         kitty graphics protocol, and {this} doesn't support it.\n\
+         kitty graphics protocol (or sixel, more slowly), and {this} supports neither.\n\
          Run kb in a terminal that does:"
     )
 }
@@ -113,7 +124,7 @@ pub fn no_graphics() -> String {
     }
     text.push_str(
         "\nkb doctor checks your setup. If you're sure the terminal can draw\n\
-         kitty graphics, KB_FORCE=1 kb starts it anyway.\n\n\
+         kitty graphics, KB_FORCE=1 kb starts it anyway; KB_SIXEL=1 kb, sixel.\n\n\
          Here kb can still draw pages in characters (ASCII mode): text as text,\n\
          pictures in coloured blocks.\n\n",
     );
@@ -125,7 +136,7 @@ pub fn no_graphics() -> String {
 /// or no answer, means no.
 pub fn ask_for_ascii() -> bool {
     use std::io::Write;
-    eprint!("{}Kitty graphics isn't available here. Fall back to ASCII mode? [Y/n] ", no_graphics());
+    eprint!("{}Neither kitty graphics nor sixel is available here. Fall back to ASCII mode? [Y/n] ", no_graphics());
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     match std::io::stdin().read_line(&mut answer) {
@@ -169,17 +180,40 @@ pub fn run() -> i32 {
         None => report.note("terminal", &name),
     }
     let terminal = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
-    let draws = crate::term::draws_graphics(ASK_DOCTOR);
-    match (draws, multiplexer_here()) {
-        (Some(true), _) => report.ok("graphics", "the terminal draws kitty graphics"),
-        (Some(false), Some(name)) => report.note(
+    let draws = crate::term::graphics(ASK_DOCTOR);
+    let wezterm = crate::term::in_wezterm();
+    match (draws.map(|support| (support, support.best(wezterm))), multiplexer_here()) {
+        (Some((_, Graphics::Kitty)), _) => report.ok("graphics", "the terminal draws kitty graphics"),
+        (Some((support, Graphics::Sixel)), _) if support.kitty => report.ok(
             "graphics",
-            &format!("{name} doesn't pass kitty graphics on, so kb draws pages in characters; run kb outside it"),
+            "WezTerm draws kitty graphics and sixel: kb draws pages in sixel, as WezTerm draws kitty images \
+             laid over each other wrong; Kitty graphics mode in the ⋮ menu tries them anyway",
         ),
-        (Some(false), None) => report.note(
+        (Some((_, Graphics::Sixel)), Some(name)) => report.ok(
             "graphics",
             &format!(
-                "the terminal doesn't draw kitty graphics, so kb draws pages in characters; {} draw pixels",
+                "{name} passes sixel on but not kitty graphics, so kb draws pages in sixel, whole each frame, \
+                 which is slower; for kitty graphics, run kb outside {name}"
+            ),
+        ),
+        (Some((_, Graphics::Sixel)), None) => report.ok(
+            "graphics",
+            &format!(
+                "the terminal draws sixel, not kitty graphics: kb draws pages in sixel, whole each frame, \
+                 which is slower; {} draw kitty graphics",
+                kitty_terminal_list()
+            ),
+        ),
+        (Some((_, Graphics::Text)), Some(name)) => report.note(
+            "graphics",
+            &format!(
+                "{name} doesn't pass kitty graphics or sixel on, so kb draws pages in characters; run kb outside it"
+            ),
+        ),
+        (Some((_, Graphics::Text)), None) => report.note(
+            "graphics",
+            &format!(
+                "the terminal draws neither kitty graphics nor sixel, so kb draws pages in characters; {} draw pixels",
                 terminal_list()
             ),
         ),
@@ -277,12 +311,13 @@ mod tests {
 
     #[test]
     fn says_why_without_blaming_a_terminal_that_works() {
-        assert!(why_no_graphics(None, Some("Terminal")).contains("and Terminal doesn't support it"));
-        assert!(why_no_graphics(None, None).contains("and this terminal doesn't"));
+        assert!(why_no_graphics(None, Some("Terminal")).contains("and Terminal supports neither"));
+        assert!(why_no_graphics(None, None).contains("and this terminal supports neither"));
         // Ghostty's name, passed on through something kb didn't recognise.
-        assert!(why_no_graphics(None, Some("Ghostty")).contains("and this terminal doesn't"));
+        assert!(why_no_graphics(None, Some("Ghostty")).contains("and this terminal supports neither"));
         assert!(why_no_graphics(Some("Zellij"), Some("Ghostty")).contains("inside Zellij,"));
         assert_eq!(terminal_list(), "Ghostty, kitty, WezTerm or Rex");
+        assert_eq!(kitty_terminal_list(), "Ghostty, kitty or Rex");
     }
 
     #[test]

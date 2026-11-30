@@ -26,6 +26,10 @@ pub enum Item {
     Zoom,
     /// The page in characters, or (as "Exit ASCII mode") in pixels again.
     Ascii,
+    /// Where kb draws in sixel though the terminal also has kitty graphics
+    /// (WezTerm), kitty graphics, or (as "Exit kitty graphics mode") sixel
+    /// again.
+    Kitty,
     /// Inspect mode: point at an element for its details.
     SelectElement,
     /// The page's HTML, as it is now, in the user's editor.
@@ -51,7 +55,7 @@ impl Item {
             Item::Shortcuts => Some(Action::Help),
             Item::Quit => Some(Action::Quit),
             // The zoom row shows its buttons where the keys would go.
-            Item::Zoom | Item::Ascii | Item::ViewSource | Item::Network => None,
+            Item::Zoom | Item::Ascii | Item::Kitty | Item::ViewSource | Item::Network => None,
         }
     }
 }
@@ -69,6 +73,9 @@ pub struct Offer {
     pub images: bool,
     /// Whether the page is in characters now, so that the item leaves it.
     pub in_ascii: bool,
+    /// Where the terminal has both kitty graphics and sixel, whether the
+    /// page is in kitty graphics now; None where there is no choice.
+    pub in_kitty: Option<bool>,
 }
 
 /// A line of the menu: an item and what it says, or a rule between groups.
@@ -125,6 +132,9 @@ impl Menu {
                 item(Item::SelectElement, "Select element"),
                 item(Item::Ascii, if offer.in_ascii { "Exit ASCII mode" } else { "ASCII mode" })
                     .filter(|_| offer.images),
+                offer.in_kitty.and_then(|on| {
+                    item(Item::Kitty, if on { "Exit kitty graphics mode" } else { "Kitty graphics mode" })
+                }),
                 item(Item::ViewSource, "View source"),
                 item(Item::Network, "Network performance"),
                 item(Item::Devtools, "Developer tools").filter(|_| offer.devtools),
@@ -301,7 +311,7 @@ mod tests {
         menu.key(&Key { code, ctrl: false, alt: false, shift: false, cmd: false })
     }
 
-    const PLAIN: Offer = Offer { windows: 1, devtools: false, images: true, in_ascii: false };
+    const PLAIN: Offer = Offer { windows: 1, devtools: false, images: true, in_ascii: false, in_kitty: None };
 
     #[test]
     fn it_offers_only_what_can_be_done_now() {
@@ -318,7 +328,7 @@ mod tests {
                 Item::Quit
             ]
         );
-        let all = Menu::new(Offer { windows: 2, devtools: true, images: true, in_ascii: false });
+        let all = Menu::new(Offer { windows: 2, devtools: true, images: true, in_ascii: false, in_kitty: None });
         assert_eq!(
             all.items(),
             [
@@ -469,5 +479,17 @@ mod tests {
         let leaving = rows(Offer { in_ascii: true, ..PLAIN });
         assert!(leaving.contains(&exit) && !leaving.contains(&enter));
         assert!(!Menu::new(Offer { images: false, in_ascii: true, ..PLAIN }).items().contains(&Item::Ascii));
+    }
+
+    #[test]
+    fn kitty_graphics_mode_only_where_there_is_a_choice_and_after_ascii_mode() {
+        let rows = |offer: Offer| Menu::new(offer).rows;
+        assert!(!Menu::new(PLAIN).items().contains(&Item::Kitty));
+        let sixel = rows(Offer { in_kitty: Some(false), ..PLAIN });
+        let at = sixel.iter().position(|row| matches!(row, Row::Item(Item::Kitty, _))).expect("offered");
+        assert_eq!(sixel[at], Row::Item(Item::Kitty, "Kitty graphics mode".to_owned()));
+        assert!(matches!(sixel[at - 1], Row::Item(Item::Ascii, _)));
+        let kitty = rows(Offer { in_kitty: Some(true), ..PLAIN });
+        assert!(kitty.contains(&Row::Item(Item::Kitty, "Exit kitty graphics mode".to_owned())));
     }
 }

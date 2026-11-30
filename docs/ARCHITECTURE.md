@@ -35,17 +35,66 @@ is what keeps a slow terminal from falling behind.
 
 ## Startup
 
-Before Chrome starts, kb asks the terminal whether it draws kitty graphics
-(`term::draws_graphics`): a query about a one-pixel image, then a request
+Before Chrome starts, kb asks the terminal how it draws pages
+(`term::graphics`): a query about a one-pixel kitty image, then a request
 for its attributes (DA1). Every terminal answers DA1, and answers in order,
-so a DA1 reply with no graphics reply before it means no. kb then says
+so a DA1 reply with no graphics reply before it means no kitty graphics.
+Kitty graphics come first; failing them, a 4 among the DA1 attributes
+means sixel, and kb draws pages in sixel (see "Sixel" below). With
+neither, kb says
 why (naming tmux, screen or Zellij when it is inside one) and asks whether
 to draw pages in characters instead (see "Characters" below); Enter means
 yes, and no exits as before. It waits 1.5 s at most (`kb doctor` waits 5). With
 no answer by then, as over a slow link, kb goes ahead as if the answer were
 yes. It asks last, just before entering raw mode, so replies that come
 later are read and ignored by the input thread instead of being left for
-the shell when a later step fails. `KB_FORCE=1` skips the question.
+the shell when a later step fails. `KB_FORCE=1` skips the question, and
+`KB_SIXEL=1` skips it for sixel.
+
+## Sixel (`src/term/sixel.rs`)
+
+Sixel has no stored images and no placements, so where kitty graphics move
+what scrolled and send only what changed, each frame is sent whole. It is
+scaled to the pane's pixels, given a palette of its own (median cut, at most
+255 colours; most pages have fewer, and keep them exactly), and written in
+sixel display mode (DECSDM, `?80h`), which puts the image at the top left
+without scrolling the screen when it reaches the bottom row. The rows above
+the page are part of the image, left transparent, and the bar is drawn over
+them. A frame covers every box drawn on the page, so after one they are drawn
+again; a box that closes blanks its cells, taking the pixels with them, so
+the frame is drawn again then too. The logo is a kitty image and isn't
+shown. The agent's pointer is painted into the frame as it is encoded:
+`SixelPage` keeps the last frame decoded, so moving the pointer re-encodes
+without decoding Chrome's PNG again. Each move sends the whole frame, so in
+sixel the pointer doesn't wiggle while it waits; it is drawn again only
+while it drifts to a point or fades, at most ten times a second.
+
+WezTerm answers for both kitty graphics and sixel, and kb uses sixel there
+(`Support::best`). WezTerm draws a kitty image laid over cells that already
+hold one wrong, cut into pieces, and each such placement costs it more
+memory and time until it stops answering, in every window. kb lays images
+over the page all the time (what changed, what scrolled, the pointer), so
+icons came out in fragments and an agent driving kb hung WezTerm within
+seconds. Whole frames by sixel have nothing laid over anything. Kitty
+graphics mode in the ⋮ menu (offered where a terminal has both) switches to
+kitty graphics; in WezTerm it first asks, in kb's own dialog, and then
+sends whole frames only, with the pointer hidden.
+
+Inside tmux (`TMUX` set), which passes sixel on when the terminal has it,
+things differ. tmux answers the question about sixel itself, yes whether
+or not the terminal it runs in has it, so kb also asks tmux
+(`#{client_termfeatures}`) and takes sixel only if that lists it. tmux has
+no display mode and puts an image at the cursor, so each image is placed
+where it goes and the bar's rows aren't part of it. It deletes an image
+when text is written on any row the image covers, beside it too, so with a
+box open the page is drawn as bands of the rows no box is on (`pieces`),
+and drawn again when a box opens, closes or moves; on a box's rows only
+the box shows. And tmux keeps a row free below every image, scrolling the
+pane to make one, which would put the image under the bar; so the page's
+last row of cells is left out (cropped, not squeezed). tmux sizes images
+by its own idea of the pane's cell and scales them to the terminal's, and
+a pane made before tmux heard the terminal's cell size keeps 8 by 16; kb
+draws by the cell tmux reports, so the page fits, enlarged.
 
 ## Engine (`src/engine/`)
 

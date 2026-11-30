@@ -15,8 +15,9 @@ use crate::term::ascii::{AsciiPage, Style, Text};
 use crate::term::cursor::{self, AgentCursor};
 use crate::term::input::{Button, Event, Key, KeyCode, Mouse, MouseKind, Parser};
 use crate::term::page::{PageImage, Route};
+use crate::term::sixel::SixelPage;
 use crate::term::size::{self, Window};
-use crate::term::{self, graphics};
+use crate::term::{self, graphics, Graphics, Support};
 use crate::ui::{self, AddressBar, Edit, Hit};
 use std::fs::File;
 use std::io::Write;
@@ -197,6 +198,10 @@ const DESCRIBE: &str = r#"(function() { const el = this, s = getComputedStyle(el
 
 /// How long the address field stays orange after an agent's last command.
 const DRIVEN: Duration = Duration::from_secs(10);
+/// In sixel the whole frame is sent again to move the agent's pointer, so
+/// it moves at most ten times a second, not thirty, and only while it is
+/// on its way somewhere or fading.
+const SIXEL_POINTER_GAP: Duration = Duration::from_millis(100);
 
 /// How long `kb ctl pick` waits for the user: at most a minute, so that the
 /// answer comes before `kb ctl` stops waiting for it.
@@ -361,6 +366,28 @@ const TEXT_AFTER_INPUT: Duration = Duration::from_secs(1);
 const TEXT_SCROLL_WAIT: Duration = Duration::from_millis(120);
 const TEXT_WAIT: Duration = Duration::from_secs(2);
 
+/// What to take the terminal to draw: kitty graphics with KB_FORCE, sixel
+/// with KB_SIXEL (neither asks), or what it answers; one that doesn't
+/// answer is taken to draw kitty graphics.
+fn choose_support(force: bool, sixel: bool, ask: impl FnOnce() -> Option<Support>) -> Support {
+    let kitty = Support { kitty: true, sixel: false };
+    if force {
+        kitty
+    } else if sixel {
+        Support { kitty: false, sixel: true }
+    } else {
+        ask().unwrap_or(kitty)
+    }
+}
+
+/// Whether box `over` covers all of `rect`.
+fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
+    over.col <= rect.col
+        && over.row <= rect.row
+        && rect.col + rect.width <= over.col + over.width
+        && rect.row + rect.height <= over.row + over.height
+}
+
 /// Append a line to the file named by KB_LOG, if set. For diagnosing
 /// terminals: what size was detected, what frames arrived, where clicks went.
 fn log(line: std::fmt::Arguments) {
@@ -417,8 +444,24 @@ struct App {
     file_query: Option<std::path::PathBuf>,
     /// The page's image on the screen.
     page: PageImage,
-    /// Whether the terminal draws kitty graphics, or said it doesn't.
+    /// Whether the terminal draws images, kitty or sixel, or said it doesn't.
     graphics: bool,
+    /// The page drawn as sixel images, whole each frame: where the
+    /// terminal draws sixel but not kitty graphics, in WezTerm, with
+    /// KB_SIXEL, or after Exit kitty graphics mode.
+    sixel: Option<SixelPage>,
+    /// What the terminal said it can draw, for the ⋮ menu to offer a choice
+    /// where it has both.
+    support: Support,
+    /// Whether kb runs in WezTerm, which draws kitty images laid over each
+    /// other wrong, and hangs on the agent's pointer moving over the page.
+    wezterm: bool,
+    /// In sixel, the cells blanked as boxes were drawn again or went away
+    /// since the frame: blanking them wiped the page's pixels there too, so
+    /// where no box covers them any more, the frame is drawn again.
+    uncovered: std::cell::RefCell<Vec<ui::Rect>>,
+    /// Under tmux, the boxes the last sixel frame was drawn around.
+    sixel_holes: Vec<ui::Rect>,
     /// The page drawn in characters in place of the image: in a terminal
     /// that can't draw images, with KB_ASCII, or after about:ascii.
     ascii: Option<AsciiPage>,
@@ -563,10 +606,16 @@ pub fn run(options: Options) -> Result<(), String> {
     // Asked last, just before raw mode, with nothing left that can fail:
     // when the terminal answers too late for the question, kb's input
     // reader takes the replies instead of the shell.
-    // One that says it can't draw images can have the page in characters,
-    // if the user says so (or asked for it with KB_ASCII).
-    let graphics = std::env::var_os("KB_FORCE").is_some() || term::draws_graphics(crate::doctor::ASK_KB) != Some(false);
-    if !graphics && std::env::var_os("KB_ASCII").is_none() && !crate::doctor::ask_for_ascii() {
+    // Kitty graphics where the terminal has them (but sixel first in
+    // WezTerm), then sixel, then (if the user says so, or asked for it with
+    // KB_ASCII) the page in characters. One that doesn't answer is taken to
+    // draw kitty graphics.
+    let support =
+        choose_support(std::env::var_os("KB_FORCE").is_some(), std::env::var_os("KB_SIXEL").is_some(), || {
+            term::graphics(crate::doctor::ASK_KB)
+        });
+    let drawing = support.best(term::in_wezterm());
+    if drawing == Graphics::Text && std::env::var_os("KB_ASCII").is_none() && !crate::doctor::ask_for_ascii() {
         claim.socket.remove();
         // Explained already; main has nothing to add.
         return Err(String::new());
@@ -578,7 +627,7 @@ pub fn run(options: Options) -> Result<(), String> {
         hook(info);
     }));
     let socket = claim.socket.clone();
-    let result = browse(options, &profile, window, claim, graphics);
+    let result = browse(options, &profile, window, claim, drawing, support);
     socket.remove();
     term::leave();
     result
@@ -589,8 +638,11 @@ fn browse(
     profile: &std::path::Path,
     window: Window,
     claim: control::Claim,
-    graphics: bool,
+    drawing: Graphics,
+    support: Support,
 ) -> Result<(), String> {
+    let graphics = drawing != Graphics::Text;
+    let sixel = drawing == Graphics::Sixel;
     let (tx, rx) = mpsc::channel();
     let instance = control::id().unwrap_or_default();
     let commands = tx.clone();
@@ -681,6 +733,13 @@ fn browse(
         file_query: None,
         page: Default::default(),
         graphics,
+        sixel: sixel.then(SixelPage::default),
+        support,
+        // Only where it answered for both: a terminal started from a
+        // WezTerm shell inherits TERM_PROGRAM.
+        wezterm: support.kitty && support.sixel && term::in_wezterm(),
+        uncovered: Default::default(),
+        sixel_holes: Vec::new(),
         ascii,
         frame_scroll: (0.0, 0.0),
         frame_at: Instant::now(),
@@ -694,7 +753,8 @@ fn browse(
         help: false,
         help_rect: None,
         instance,
-        splash: if ascii_at_start { None } else { crate::splash::Splash::new() },
+        // The logo is a kitty image.
+        splash: if ascii_at_start || sixel { None } else { crate::splash::Splash::new() },
         committed: false,
         started: Instant::now(),
         focused: true,
@@ -758,7 +818,8 @@ fn browse(
     match std::env::var("KB_TRANSFER").as_deref() {
         Ok("png") => app.png_only = true,
         Ok("pty") => {}
-        _ if !app.graphics => {}
+        // Files are a kitty graphics transfer; sixel goes through the pty.
+        _ if !app.graphics || app.sixel.is_some() => {}
         _ => app.file_query = graphics::ask_about_files(),
     }
     app.chrome.hold_acks();
@@ -789,6 +850,10 @@ fn browse(
         }
         if app.agent_last.is_some() {
             wait = wait.min(cursor::FRAME_GAP);
+        }
+        // A drawing held back for the terminal goes as soon as it can.
+        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
+            wait = Duration::ZERO;
         }
         match rx.recv_timeout(wait) {
             Ok(message) => messages.push(message),
@@ -1231,6 +1296,10 @@ impl App {
         }
         self.help_rect = None;
         self.modal_rects.clear();
+        self.uncovered.borrow_mut().clear();
+        if let Some(sixel) = &mut self.sixel {
+            sixel.forget();
+        }
     }
 
     fn page_rows(&self) -> u16 {
@@ -1374,6 +1443,8 @@ impl App {
             (
                 "frames",
                 match (self.by_file, self.png_only) {
+                    _ if self.ascii.is_some() => "in characters (ASCII mode)".to_owned(),
+                    _ if self.sixel.is_some() => "as sixel, each frame whole".to_owned(),
                     (_, true) => "through the pty, whole PNG frames (KB_TRANSFER=png)".to_owned(),
                     (true, false) => "by file, what moved or changed".to_owned(),
                     (false, false) => "through the pty, what moved or changed".to_owned(),
@@ -1436,6 +1507,9 @@ impl App {
     /// is in the cells themselves, so it is drawn there again.
     fn uncover(&self, out: &mut Vec<u8>, rect: ui::Rect) {
         ui::blank(out, rect);
+        if self.sixel.is_some() && self.ascii.is_none() {
+            self.uncovered.borrow_mut().push(rect);
+        }
         if let Some(ascii) = &self.ascii {
             // The boxes still drawn, which a wide letter at the edge mustn't
             // be written over.
@@ -1469,6 +1543,37 @@ impl App {
         self.splash = None;
         self.cursor = None;
         self.text_wanted = true;
+        self.clear();
+        self.draw(true);
+    }
+
+    /// Kitty graphics mode from the ⋮ menu, where the terminal has both
+    /// kitty graphics and sixel: draw the page with kitty graphics, or in
+    /// sixel again. In WezTerm it asks first, in a dialog, what may go wrong.
+    fn toggle_kitty(&mut self) {
+        if self.sixel.is_some() && self.wezterm {
+            self.close_menu();
+            self.close_help();
+            self.dialog = Some(Dialog::kitty(
+                "WezTerm",
+                "menus show through the page, and pages draw whole each frame, which slowly takes more memory",
+            ));
+            return;
+        }
+        self.switch_graphics();
+    }
+
+    /// Draw the page with kitty graphics, or in sixel again.
+    fn switch_graphics(&mut self) {
+        self.sixel = match self.sixel.take() {
+            Some(_) => None,
+            None => Some(SixelPage::default()),
+        };
+        self.note(if self.sixel.is_some() { "Pages in sixel" } else { "Pages in kitty graphics" });
+        // The logo and the pointer are kitty images, drawn again as needed;
+        // the page starts again from a clean screen either way.
+        self.splash = None;
+        self.cursor = None;
         self.clear();
         self.draw(true);
     }
@@ -1635,6 +1740,9 @@ impl App {
             self.uncover(&mut out, rect);
             term::write(&out);
         }
+        if self.sixel_wiped() {
+            self.undrawn.frame = true;
+        }
     }
 
     /// Carry out `kb ctl viewport`: lay the page out at a given size, or go
@@ -1699,14 +1807,49 @@ impl App {
             let (cols, rows) = self.shown;
             let scaled = self.fixed.is_some();
             let route = match (self.by_file, self.png_only) {
+                // In WezTerm, kitty graphics only as whole frames: kb's
+                // layers lay images over the page, which hangs it.
+                _ if self.wezterm => Route::Png,
                 (_, true) => Route::Png,
                 (true, false) => Route::Files,
                 (false, false) => Route::Layers,
             };
             let start = std::time::Instant::now();
-            let drawn = match &mut self.ascii {
-                Some(ascii) => ascii.draw(&mut out, png, cols, rows, 2, self.frame_scroll),
-                None => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
+            // In sixel the agent's pointer is painted into the frame.
+            let opacity = self.pointer_opacity();
+            let pointer_shows = opacity > 0.0 && !self.pointer_covered();
+            let pointer = match &mut self.cursor {
+                Some(cursor) if pointer_shows && self.sixel.is_some() => Some(cursor.paint(cell, opacity)),
+                Some(cursor) => {
+                    if self.sixel.is_some() {
+                        cursor.unpaint();
+                    }
+                    None
+                }
+                None => None,
+            };
+            let drawn = match (&mut self.ascii, &mut self.sixel) {
+                (Some(ascii), _) => ascii.draw(&mut out, png, cols, rows, 2, self.frame_scroll),
+                (None, Some(sixel)) => {
+                    // Under tmux the page is drawn around the boxes, which
+                    // would delete it when drawn again over it.
+                    let holes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+                        .into_iter()
+                        .flatten()
+                        .chain(self.modal_rects.iter().copied())
+                        .collect();
+                    // The image is drawn over every box; they are drawn
+                    // again on it below, with nothing to give back.
+                    self.help_rect = None;
+                    self.menu_rect = None;
+                    self.tip_rect = None;
+                    self.modal_rects.clear();
+                    self.uncovered.borrow_mut().clear();
+                    let drawn = sixel.draw(&mut out, png, self.frames, cols, rows, cell, 2, pointer, &holes);
+                    self.sixel_holes = holes;
+                    drawn
+                }
+                (None, None) => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
             };
             crate::trace::event("draw", format_args!("{:.1}ms\t{drawn}", start.elapsed().as_secs_f64() * 1000.0));
             log(format_args!("drew {drawn}"));
@@ -1731,6 +1874,45 @@ impl App {
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
         }
+        // A box that closed took the sixel pixels under it with it; and
+        // under tmux, a box that opened or moved over the page deleted it.
+        // The frame is drawn again as the main loop draws Chrome's, once the
+        // terminal has taken what was written.
+        if self.sixel_wiped() || self.sixel_holes_moved() {
+            self.undrawn.frame = true;
+        }
+    }
+
+    /// Under tmux, whether the boxes over the page aren't the ones the last
+    /// sixel frame was drawn around.
+    fn sixel_holes_moved(&self) -> bool {
+        if self.sixel.is_none() || self.ascii.is_some() || std::env::var_os("TMUX").is_none() {
+            return false;
+        }
+        let mut boxes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+            .into_iter()
+            .flatten()
+            .chain(self.modal_rects.iter().copied())
+            .collect();
+        let mut holes = self.sixel_holes.clone();
+        let key = |r: &ui::Rect| (r.row, r.col, r.width, r.height);
+        boxes.sort_by_key(key);
+        holes.sort_by_key(key);
+        boxes != holes && self.frame.is_some() && (self.splash.is_none() || self.committed)
+    }
+
+    /// In sixel, whether cells were blanked that no box covers now, so the
+    /// frame must be drawn again to put the page back there; and whether it
+    /// can be (not under the logo). Forgets the blanked cells either way.
+    fn sixel_wiped(&self) -> bool {
+        let uncovered = std::mem::take(&mut *self.uncovered.borrow_mut());
+        let boxes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+            .into_iter()
+            .flatten()
+            .chain(self.modal_rects.iter().copied())
+            .collect();
+        let wiped = uncovered.iter().any(|rect| !boxes.iter().any(|over| covers(*over, *rect)));
+        wiped && self.frame.is_some() && (self.splash.is_none() || self.committed)
     }
 
     /// Draw what the page asks over it: the file chooser, then a dialog on
@@ -1802,7 +1984,7 @@ impl App {
         let mut changed = false;
         match self.devtools.dialog().cloned() {
             // kb's own question is answered first; the page's waits for it.
-            Some(_) if self.dialog.as_ref().is_some_and(|dialog| dialog.id == dialog::QUIT) => {}
+            Some(_) if self.dialog.as_ref().is_some_and(|dialog| dialog::is_kbs(dialog.id)) => {}
             Some(question) if self.dialog.as_ref().map(|dialog| dialog.id) != Some(question.id) => {
                 if let Asking::Dialog { kind, message, default } = &question.asking {
                     self.dialog =
@@ -1813,7 +1995,7 @@ impl App {
             }
             Some(_) => {}
             // kb's own question isn't the page's to take away.
-            None if self.dialog.as_ref().is_some_and(|dialog| dialog.id == dialog::QUIT) => {}
+            None if self.dialog.as_ref().is_some_and(|dialog| dialog::is_kbs(dialog.id)) => {}
             None => changed |= self.dialog.take().is_some(),
         }
         match self.devtools.chooser().cloned() {
@@ -1860,6 +2042,12 @@ impl App {
         let Some(dialog) = self.dialog.take() else { return };
         if dialog.id == dialog::QUIT {
             self.quit_clicked = ok;
+            return;
+        }
+        if dialog.id == dialog::KITTY {
+            if ok {
+                self.switch_graphics();
+            }
             return;
         }
         self.devtools.answer_dialog(dialog.id, ok, typed, &mut self.chrome);
@@ -2127,6 +2315,9 @@ impl App {
             devtools: self.chrome.has_devtools(),
             images: self.graphics,
             in_ascii: self.ascii.is_some(),
+            // In characters there are no images to draw either way.
+            in_kitty: (self.support.kitty && self.support.sixel && self.ascii.is_none())
+                .then_some(self.sixel.is_none()),
         };
         self.menu = Some(Menu::new(offer));
         if let Some(splash) = &mut self.splash {
@@ -2162,6 +2353,7 @@ impl App {
                 self.network_request = Some(self.chrome.evaluate_value(TIMINGS));
             }
             menu::Item::Ascii => self.toggle_ascii(),
+            menu::Item::Kitty => self.toggle_kitty(),
             // The key quits at once; from the menu, it asks first.
             menu::Item::Quit => self.ask_quit(),
             // A popup may have closed while the menu was open: then there
@@ -2248,28 +2440,16 @@ impl App {
     /// while the address field is orange and fades out after, and steps
     /// aside for anything drawn over the page.
     fn move_cursor(&mut self) {
-        // The pointer is an image; in characters there is none to draw.
-        if self.ascii.is_some() {
+        // In characters there is no pointer to draw. In kitty graphics in
+        // WezTerm, the pointer moving over the page would hang it.
+        if self.ascii.is_some() || (self.wezterm && self.sixel.is_none()) {
             return;
         }
-        let now = Instant::now();
-        let since = self.agent_last.map(|at| now.saturating_duration_since(at));
-        let opacity = match since {
-            Some(since) if since < DRIVEN => 1.0,
-            Some(since) if since < DRIVEN + cursor::FADE => {
-                1.0 - (since - DRIVEN).as_secs_f64() / cursor::FADE.as_secs_f64()
-            }
-            _ => 0.0,
-        };
+        let opacity = self.pointer_opacity();
         if opacity == 0.0 {
             self.agent_last = None;
         }
-        let covered = self.splash.is_some()
-            || self.help
-            || self.menu.is_some()
-            || self.dialog.is_some()
-            || self.picker.is_some()
-            || self.inspecting;
+        let covered = self.pointer_covered();
         let point = self.devtools.take_agent_point().map(|point| self.to_pane(point));
         // It first appears in the middle of the page, if not where the
         // agent is acting.
@@ -2278,6 +2458,25 @@ impl App {
         let cursor = self.cursor.get_or_insert_with(|| AgentCursor::new(point.unwrap_or(middle)));
         if let Some(point) = point {
             cursor.aim(point);
+        }
+        // In sixel it is painted into the frame, so the whole frame is drawn
+        // again to move it: only when it has moved or faded, at most every
+        // SIXEL_POINTER_GAP; and once more without it when it goes.
+        if self.sixel.is_some() {
+            let shows = opacity > 0.0 && !covered;
+            let moved = cursor.paint_due(opacity) && cursor.due_after(SIXEL_POINTER_GAP);
+            let drawable = self.frame.is_some() && (self.splash.is_none() || self.committed);
+            if !drawable {
+                // Nothing to paint it into; the next frame is drawn without it.
+                cursor.unpaint();
+            } else if ((shows && moved) || (!shows && cursor.shown())) && term::reached(self.drawn_mark) {
+                // Like a frame from Chrome, only once the terminal has taken
+                // the last one: over a slow link, moves would otherwise pile
+                // up whole frames in the writer.
+                self.draw(true);
+                self.drawn_mark = term::mark();
+            }
+            return;
         }
         let mut out = Vec::new();
         if opacity > 0.0 && !covered {
@@ -2295,6 +2494,28 @@ impl App {
             wrapped.extend_from_slice(b"\x1b8");
             term::write(&wrapped);
         }
+    }
+
+    /// How solid the agent's pointer is now: whole while the address field
+    /// is orange, fading for a moment after, then gone.
+    fn pointer_opacity(&self) -> f64 {
+        match self.agent_last.map(|at| at.elapsed()) {
+            Some(since) if since < DRIVEN => 1.0,
+            Some(since) if since < DRIVEN + cursor::FADE => {
+                1.0 - (since - DRIVEN).as_secs_f64() / cursor::FADE.as_secs_f64()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Whether something drawn over the page hides the agent's pointer.
+    fn pointer_covered(&self) -> bool {
+        self.splash.is_some()
+            || self.help
+            || self.menu.is_some()
+            || self.dialog.is_some()
+            || self.picker.is_some()
+            || self.inspecting
     }
 
     /// A point on the page, in CSS pixels in the window, as pixels from the
@@ -2730,6 +2951,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_and_sixel_skip_the_question_and_no_answer_means_kitty() {
+        let both = Support { kitty: true, sixel: true };
+        let never = || -> Option<Support> { panic!("asked") };
+        assert_eq!(choose_support(true, true, never), Support { kitty: true, sixel: false });
+        assert_eq!(choose_support(false, true, never), Support { kitty: false, sixel: true });
+        assert_eq!(choose_support(false, false, || Some(both)), both);
+        assert_eq!(choose_support(false, false, || None), Support { kitty: true, sixel: false });
+    }
+
+    #[test]
+    fn a_box_drawn_again_covers_what_it_blanked_and_a_smaller_one_doesnt() {
+        let rect = |col, row, width, height| ui::Rect { col, row, width, height };
+        let menu = rect(50, 2, 30, 12);
+        assert!(covers(menu, menu));
+        assert!(covers(rect(1, 1, 80, 24), menu));
+        assert!(!covers(rect(50, 2, 30, 10), menu));
+        assert!(!covers(rect(51, 2, 30, 12), menu));
+    }
 
     #[test]
     fn the_network_box_puts_the_slowest_first() {
