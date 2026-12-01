@@ -336,7 +336,6 @@ pub fn png_size(png_base64: &str) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn decodes_png_and_jpeg() {
         let png = decode_png(include_bytes!("../../assets/logo.png"), Vec::new()).expect("the logo decodes");
