@@ -1,5 +1,6 @@
 use super::input::{Button, Event, Mouse, MouseKind, Parser};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -47,39 +48,16 @@ pub fn restore() {
 }
 
 thread_local! {
-    static PENDING: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static SURROGATE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
     static MOUSE: std::cell::RefCell<MouseState> = const { std::cell::RefCell::new(MouseState {
         buttons: 0, wheel_x: 0, wheel_y: 0,
     }) };
 }
 
-pub fn read_input(buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
-    let drain = |pending: &mut Vec<u8>| {
-        let n = pending.len().min(buf.len());
-        buf[..n].copy_from_slice(&pending[..n]);
-        pending.drain(..n);
-        n
-    };
-    let mut drain = drain;
-    let n = PENDING.with(|pending| drain(&mut pending.borrow_mut()));
-    if n > 0 {
-        return Ok(Some(n));
-    }
-    let Some(records) = read_records(timeout)? else { return Ok(None) };
-    PENDING.with(|pending| {
-        let mut bytes = pending.borrow_mut();
-        for record in records {
-            if record.EventType as u32 == KEY_EVENT {
-                append_key(unsafe { record.Event.KeyEvent }, &mut bytes);
-            }
-        }
-        let n = drain(&mut bytes);
-        Ok((n > 0).then_some(n))
-    })
-}
-
-fn read_records(timeout: Duration) -> io::Result<Option<Vec<INPUT_RECORD>>> {
+/// Wait up to `timeout` for console input and read what has come, up to 64
+/// records. `None` when nothing came, or when `wanted` says, once something
+/// has, that it isn't to be read after all.
+fn read_records(timeout: Duration, wanted: impl Fn() -> bool) -> io::Result<Option<Vec<INPUT_RECORD>>> {
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     // Console modes are shared with the hosting shell and other attached clients.
     let mut mode = 0;
@@ -96,6 +74,9 @@ fn read_records(timeout: Duration) -> io::Result<Option<Vec<INPUT_RECORD>>> {
     }
     if ready != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
+    }
+    if !wanted() {
+        return Ok(None);
     }
     let mut records: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
     let mut count = 0;
@@ -131,29 +112,52 @@ fn append_key(key: KEY_EVENT_RECORD, bytes: &mut Vec<u8>) {
     }
 }
 
-pub fn read_events(parser: &mut Parser, timeout: Duration) -> io::Result<Option<Vec<Event>>> {
-    let Some(records) = read_records(timeout)? else { return Ok(None) };
-    let mut bytes = Vec::new();
-    let mut events = Vec::new();
-    for record in records {
-        match record.EventType as u32 {
-            KEY_EVENT => append_key(unsafe { record.Event.KeyEvent }, &mut bytes),
-            MOUSE_EVENT => {
-                events.extend(parser.feed(&bytes));
-                bytes.clear();
-                let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
-                if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) } == 0 {
-                    return Err(io::Error::last_os_error());
+/// How long a lone Esc at the end of what was read waits for the rest of a
+/// sequence. The console hands VT input over as one record per character,
+/// at most 64 to a read, so a sequence can be cut just after its Esc, which
+/// the parser would take for the key.
+const ESC_WAIT: Duration = Duration::from_millis(10);
+
+/// Read what the console has, waiting up to 50 ms, as events, and how many
+/// bytes of terminal input they came from. `None` when nothing came, or
+/// when `paused` is set by the time it did: the keys are then left for
+/// whoever has the console (an editor). As the Unix `read_events`.
+pub fn read_events(parser: &mut Parser, paused: &AtomicBool) -> io::Result<Option<(Vec<Event>, usize)>> {
+    let wanted = || !paused.load(Ordering::SeqCst);
+    let Some(mut records) = read_records(Duration::from_millis(50), wanted)? else { return Ok(None) };
+    let (mut bytes, mut events, mut read) = (Vec::new(), Vec::new(), 0);
+    loop {
+        for record in records {
+            match record.EventType as u32 {
+                KEY_EVENT => append_key(unsafe { record.Event.KeyEvent }, &mut bytes),
+                MOUSE_EVENT => {
+                    read += bytes.len();
+                    events.extend(parser.feed(&bytes));
+                    bytes.clear();
+                    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+                    if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    MOUSE.with(|state| {
+                        events.extend(state.borrow_mut().feed(unsafe { record.Event.MouseEvent }, info.srWindow));
+                    });
                 }
-                MOUSE.with(|state| {
-                    events.extend(state.borrow_mut().feed(unsafe { record.Event.MouseEvent }, info.srWindow));
-                });
+                _ => {}
             }
-            _ => {}
+        }
+        // The rest of a sequence cut after its Esc comes straight after; a
+        // lone Esc that nothing follows is the key.
+        if bytes.last() != Some(&0x1b) {
+            break;
+        }
+        match read_records(ESC_WAIT, wanted)? {
+            Some(more) => records = more,
+            None => break,
         }
     }
+    read += bytes.len();
     events.extend(parser.feed(&bytes));
-    Ok(Some(events))
+    Ok(Some((events, read)))
 }
 
 #[derive(Default)]
@@ -233,9 +237,14 @@ pub fn ask(query: &[u8], limit: Duration) -> Option<Vec<u8>> {
         if left.is_zero() {
             break;
         }
-        let mut buf = [0u8; 256];
-        match read_input(&mut buf, left) {
-            Ok(Some(n)) => answer.extend_from_slice(&buf[..n]),
+        match read_records(left, || true) {
+            Ok(Some(records)) => {
+                for record in records {
+                    if record.EventType as u32 == KEY_EVENT {
+                        append_key(unsafe { record.Event.KeyEvent }, &mut answer);
+                    }
+                }
+            }
             Ok(None) => {}
             Err(_) => break,
         }
@@ -293,7 +302,7 @@ mod tests {
                 (mode | ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
                     & !ENABLE_MOUSE_INPUT;
             assert_ne!(SetConsoleMode(handle, cooked), 0);
-            read_records(Duration::ZERO).unwrap();
+            read_records(Duration::ZERO, || true).unwrap();
             assert_ne!(GetConsoleMode(handle, &mut mode), 0);
             assert_eq!(mode, raw_input_mode(cooked));
             assert_ne!(SetStdHandle(STD_INPUT_HANDLE, original), 0);

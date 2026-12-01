@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 #[cfg(unix)]
 static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
 #[cfg(windows)]
-pub use windows::{enter_raw, read_events, read_input, restore};
+pub use windows::{enter_raw, read_events, restore};
 
 /// Alternate screen, hidden cursor, mouse reporting (any motion, SGR
 /// encoding, pixel coordinates if offered), focus reports and bracketed
@@ -321,6 +321,31 @@ pub fn enter_raw() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read what the terminal has sent, waiting up to 50 ms, as events, and how
+/// many bytes they came from. `None` when nothing came, the read was
+/// interrupted (as by a resize), or `paused` is set by the time it came:
+/// the keys are then left for whoever has the terminal (an editor). The
+/// descriptor is read directly, with nothing buffered in between, so that
+/// what poll says is there is all there is. An error means the terminal
+/// has gone.
+#[cfg(unix)]
+pub fn read_events(
+    parser: &mut input::Parser,
+    paused: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<(Vec<input::Event>, usize)>> {
+    let mut ready = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut ready, 1, 50) } <= 0 || paused.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let mut buf = [0; 4096];
+    let read = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+    match usize::try_from(read) {
+        Ok(n) if n > 0 => Ok(Some((parser.feed(&buf[..n]), n))),
+        Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => Ok(None),
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal closed")),
+    }
 }
 
 /// Undo `enter`, and remove the frames left for the terminal. Safe to call

@@ -148,17 +148,6 @@ impl Parser {
         events
     }
 
-    /// After an input timeout, a lone Esc is a key rather than the start of
-    /// a sequence split across reads.
-    pub fn flush_escape(&mut self) -> Option<Event> {
-        if !self.pasting && self.buf == b"\x1b" {
-            self.buf.clear();
-            Some(Event::Key(Key::plain(KeyCode::Esc)))
-        } else {
-            None
-        }
-    }
-
     /// Decode one item at `pos`, returning how many bytes it used, or `None`
     /// if it is incomplete.
     fn next(&mut self, pos: usize, events: &mut Vec<Event>) -> Option<usize> {
@@ -175,8 +164,8 @@ impl Parser {
             return Some(used);
         }
         match rest.get(1) {
-            None => None,
-            Some(0x1b) => {
+            // Nothing follows in this read, so it's the Esc key itself.
+            None | Some(0x1b) => {
                 events.push(Event::Key(Key::plain(KeyCode::Esc)));
                 Some(1)
             }
@@ -531,13 +520,7 @@ mod tests {
 
     #[test]
     fn lone_escape_is_the_esc_key() {
-        let mut parser = Parser::default();
-        assert_eq!(parser.feed(b"\x1b"), []);
-        assert_eq!(parser.flush_escape(), Some(key(KeyCode::Esc)));
-        assert_eq!(parser.flush_escape(), None);
-        assert_eq!(parser.feed(b"\x1b["), []);
-        assert_eq!(parser.flush_escape(), None);
-        assert_eq!(parser.feed(b"A"), [key(KeyCode::Up)]);
+        assert_eq!(parse(b"\x1b"), [key(KeyCode::Esc)]);
     }
 
     #[test]

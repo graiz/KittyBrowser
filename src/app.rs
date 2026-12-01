@@ -234,7 +234,6 @@ fn picked(lines: &[String]) -> String {
 /// Set while an editor has the terminal, so that the input thread leaves
 /// the keys typed to it alone.
 static INPUT_PAUSED: AtomicBool = AtomicBool::new(false);
-static INPUT_GATE: Mutex<()> = Mutex::new(());
 
 /// The page's HTML as it is now, with its doctype, for View source.
 const SOURCE: &str = "(document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '') + \
@@ -657,39 +656,24 @@ fn browse(
     std::thread::spawn(move || {
         let mut parser = Parser::default();
         loop {
-            // While an editor has the terminal, its keys are its own. The
-            // descriptor is read directly, with nothing buffered in between,
-            // so that what poll says is there is all there is.
+            // While an editor has the terminal, its keys are its own.
             if INPUT_PAUSED.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            let gate = INPUT_GATE.lock().unwrap_or_else(|e| e.into_inner());
-            if INPUT_PAUSED.load(Ordering::SeqCst) {
-                continue;
-            }
-            match term::read_events(&mut parser, Duration::from_millis(50)) {
-                Ok(Some(events)) => {
+            match term::read_events(&mut parser, &INPUT_PAUSED) {
+                Ok(Some((events, n))) => {
                     for event in events {
                         if let Event::Mouse(Mouse { kind: MouseKind::Wheel(dx, dy), x, y, .. }) = &event {
-                            crate::trace::event("tick", format_args!("{dx}\t{dy}\t{x},{y}"));
+                            crate::trace::event("tick", format_args!("{dx}\t{dy}\t{x},{y}\t{n} bytes"));
                         }
                         if input.send(Msg::Term(event)).is_err() {
                             return;
                         }
                     }
-                    drop(gate);
                 }
-                // Interrupted, as by a resize: read again.
-                Ok(None) => {
-                    if let Some(event) = parser.flush_escape() {
-                        if input.send(Msg::Term(event)).is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                _ => {
+                Ok(None) => {}
+                Err(_) => {
                     let _ = input.send(Msg::TermClosed);
                     return;
                 }
@@ -2402,10 +2386,8 @@ impl App {
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
             .unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "vi" }.to_owned());
         INPUT_PAUSED.store(true, Ordering::SeqCst);
-        let gate = INPUT_GATE.lock().unwrap_or_else(|e| e.into_inner());
         term::leave();
         term::lend(true);
-        drop(gate);
         // Through the shell, as $EDITOR can carry arguments (code --wait);
         // the file is passed as $1, never read as part of the command.
         #[cfg(unix)]
