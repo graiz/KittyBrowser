@@ -197,7 +197,7 @@ fn create(name: &str, first: bool) -> io::Result<OwnedHandle> {
 
 impl Listener {
     pub fn bind(_path: &Path) -> io::Result<Self> {
-        let name = format!(r"\\.\pipe\kittybrowser-{}-{}", sid_name()?, crate::platform::windows::random_name()?);
+        let name = format!(r"\\.\pipe\kittybrowser-{}-{}", sid_name()?, crate::platform::windows::random_name());
         let pending = Some(create(&name, true)?);
         Ok(Self { name, pending })
     }

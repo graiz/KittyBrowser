@@ -820,25 +820,7 @@ fn places() -> Vec<(String, PathBuf)> {
     if let Some(home) = crate::platform::home() {
         places.push(("Home".to_owned(), home.clone()));
         for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
-            #[cfg(unix)]
             let path = home.join(name);
-            #[cfg(windows)]
-            let path = {
-                use windows_sys::Win32::UI::Shell::*;
-                let id = match name {
-                    "Desktop" => FOLDERID_Desktop,
-                    "Documents" => FOLDERID_Documents,
-                    "Downloads" => FOLDERID_Downloads,
-                    _ => FOLDERID_Pictures,
-                };
-                match crate::platform::windows::known_folder(&id) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        eprintln!("kb: finding {name}: {error}");
-                        continue;
-                    }
-                }
-            };
             if path.is_dir() {
                 places.push((name.to_owned(), path));
             }

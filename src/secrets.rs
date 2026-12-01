@@ -31,7 +31,7 @@ const FILES: [&str; 6] = [".netrc", ".npmrc", ".pypirc", ".git-credentials", ".p
 pub fn sensitive(path: &Path) -> Option<String> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     #[cfg(windows)]
-    if let Ok(data) = crate::platform::windows::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData) {
+    if let Some(data) = crate::platform::windows::local_app_data() {
         let data = data.canonicalize().unwrap_or(data);
         for folder in [
             "KittyBrowser",
@@ -136,8 +136,7 @@ mod tests {
     fn windows_profiles_and_case_insensitive_credentials_are_sensitive() {
         let home = crate::platform::home().unwrap();
         assert!(sensitive(&home.join(".SSH").join("config")).is_some());
-        let local =
-            crate::platform::windows::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData).unwrap();
+        let local = crate::platform::windows::local_app_data().unwrap();
         assert!(sensitive(&local.join("KITTYBROWSER").join("profile").join("Cookies")).is_some());
         assert!(sensitive(&local.join("Microsoft").join("Edge").join("User Data").join("Local State")).is_some());
         assert!(sensitive(&local.join("KittyBrowser-backup.txt")).is_none());

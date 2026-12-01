@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 pub mod windows;
 
+/// The user's home folder: HOME on Unix, the profile folder on Windows.
 pub fn home() -> Option<PathBuf> {
     #[cfg(unix)]
     {
@@ -12,7 +13,7 @@ pub fn home() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        windows::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile).ok()
+        std::env::home_dir()
     }
 }
 

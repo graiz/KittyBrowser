@@ -80,9 +80,7 @@ pub fn data_dir() -> Result<std::path::PathBuf, String> {
     #[cfg(unix)]
     let dir = std::path::PathBuf::from(home).join(".kittybrowser");
     #[cfg(windows)]
-    let dir = platform::windows::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
-        .map_err(|e| format!("finding Local AppData: {e}"))?
-        .join("KittyBrowser");
+    let dir = platform::windows::local_app_data().ok_or("LOCALAPPDATA is not set")?.join("KittyBrowser");
     files::private_dir(&dir)?;
     Ok(dir)
 }

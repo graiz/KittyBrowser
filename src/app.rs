@@ -2393,8 +2393,14 @@ impl App {
         #[cfg(unix)]
         let child =
             std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).spawn();
+        // Through cmd for the same reason. cmd has no $1, so the path goes in
+        // the command, quoted: a Windows path can't hold a quote to end it.
+        // /S takes the outer quotes off and leaves the rest as it is.
         #[cfg(windows)]
-        let child = crate::platform::windows::editor(&editor, &path);
+        let child = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd").raw_arg(format!("/S /C \"{editor} \"{}\"\"", path.display())).spawn()
+        };
         match child {
             Ok(child) => self.editor = Some((child, editor)),
             Err(error) => {

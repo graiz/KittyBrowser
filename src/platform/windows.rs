@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::*;
@@ -20,20 +20,10 @@ pub fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
 }
 
-pub fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
-    let mut pointer = std::ptr::null_mut();
-    let result =
-        unsafe { windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut pointer) };
-    if result < 0 {
-        return Err(io::Error::other(format!("Known Folder lookup failed ({result:#x})")));
-    }
-    let path = unsafe {
-        let len = (0..).take_while(|&n| *pointer.add(n) != 0).count();
-        let value = std::ffi::OsString::from_wide(std::slice::from_raw_parts(pointer, len));
-        windows_sys::Win32::System::Com::CoTaskMemFree(pointer.cast());
-        PathBuf::from(value)
-    };
-    Ok(path)
+/// %LOCALAPPDATA%: the user's own application data, not roamed to other
+/// machines.
+pub fn local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()).map(PathBuf::from)
 }
 
 pub fn user_sid() -> io::Result<Vec<u8>> {
@@ -160,20 +150,21 @@ impl Drop for Security {
     }
 }
 
-pub fn random_name() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
-    let result = unsafe {
-        windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
-            std::ptr::null_mut(),
-            bytes.as_mut_ptr(),
-            bytes.len() as u32,
-            windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
+/// A name for a private folder or pipe that is new each time: 32 hex digits
+/// hashed from the process, a count and the time, with std's randomly keyed
+/// hasher. Nothing depends on it being secret: what kb makes under it has
+/// an owner-only DACL and is created new, failing if it is there already.
+pub fn random_name() -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+    let half = |salt: u8| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        (salt, std::process::id(), count, time).hash(&mut hasher);
+        hasher.finish()
     };
-    if result < 0 {
-        return Err(io::Error::other(format!("generating a private filename failed ({result:#x})")));
-    }
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 pub fn file_id(file: &std::fs::File) -> io::Result<(u32, u64)> {
@@ -184,24 +175,4 @@ pub fn file_id(file: &std::fs::File) -> io::Result<(u32, u64)> {
     }
 
     Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
-}
-
-pub fn editor(editor: &str, path: &std::path::Path) -> io::Result<std::process::Child> {
-    let mut count = 0;
-    let args = unsafe { windows_sys::Win32::UI::Shell::CommandLineToArgvW(wide(editor).as_ptr(), &mut count) };
-    if args.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let words: Vec<_> = unsafe {
-        std::slice::from_raw_parts(args, count as usize)
-            .iter()
-            .map(|&word| {
-                let len = (0..).take_while(|&n| *word.add(n) != 0).count();
-                std::ffi::OsString::from_wide(std::slice::from_raw_parts(word, len))
-            })
-            .collect()
-    };
-    unsafe { LocalFree(args.cast()) };
-    let program = words.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "EDITOR needs a program"))?;
-    std::process::Command::new(program).args(&words[1..]).arg(path).spawn()
 }

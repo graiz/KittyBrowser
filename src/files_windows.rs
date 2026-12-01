@@ -52,7 +52,7 @@ fn make_private(path: &Path) -> io::Result<()> {
 pub fn private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     let security = Security::new()?;
     for _ in 0..10 {
-        let path = std::env::temp_dir().join(format!("{prefix}{}", random_name()?));
+        let path = std::env::temp_dir().join(format!("{prefix}{}", random_name()));
         if unsafe { CreateDirectoryW(wide(&path).as_ptr(), &security.attributes()) } != 0 {
             return Ok(path);
         }
