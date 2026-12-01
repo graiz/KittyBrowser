@@ -85,7 +85,13 @@ fn terminal_list() -> String {
 /// The terminals kb draws kitty graphics in: not WezTerm, where it draws
 /// sixel, nor Windows Terminal, which has only sixel.
 fn kitty_terminal_list() -> String {
-    list(TERMINALS.iter().map(|(name, _)| *name).filter(|name| !["WezTerm", "Windows Terminal"].contains(name)).collect())
+    list(
+        TERMINALS
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !["WezTerm", "Windows Terminal"].contains(name))
+            .collect(),
+    )
 }
 
 /// Names as a sentence lists them: "a, b or c".
