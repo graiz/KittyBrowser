@@ -1,5 +1,4 @@
 use super::input::{Button, Event, Mouse, MouseKind, Parser};
-use crate::platform::windows::wide;
 use std::io;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -245,77 +244,10 @@ pub fn ask(query: &[u8], limit: Duration) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-struct ClipboardWindow(HWND);
-
-impl ClipboardWindow {
-    fn new() -> io::Result<Self> {
-        use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let window = unsafe {
-            CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if window.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(window))
-    }
-}
-
-impl Drop for ClipboardWindow {
-    fn drop(&mut self) {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
-    }
-}
-
-pub fn copy(text: &str) -> io::Result<()> {
-    use windows_sys::Win32::System::DataExchange::*;
-    use windows_sys::Win32::System::Memory::*;
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-    // EmptyClipboard needs a window owner for the subsequent SetClipboardData.
-    let window = ClipboardWindow::new()?;
-    let value = wide(text);
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, value.len() * 2) };
-    if memory.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let pointer = unsafe { GlobalLock(memory) };
-    if pointer.is_null() {
-        unsafe { GlobalFree(memory) };
-        return Err(io::Error::last_os_error());
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(value.as_ptr(), pointer.cast(), value.len());
-        GlobalUnlock(memory);
-    }
-    if unsafe { OpenClipboard(window.0) } == 0 {
-        unsafe { GlobalFree(memory) };
-        return Err(io::Error::last_os_error());
-    }
-    let ok = unsafe { EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null() };
-    let error = io::Error::last_os_error();
-    unsafe { CloseClipboard() };
-    if !ok {
-        unsafe { GlobalFree(memory) };
-        return Err(error);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::windows::wide;
 
     #[test]
     fn reader_repairs_console_modes_changed_by_another_client() {
@@ -434,70 +366,5 @@ mod tests {
         assert_eq!(raw & (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE), 0);
         assert_ne!(raw & ENABLE_INSERT_MODE, 0);
         assert_eq!(raw_input_mode(shell | ENABLE_MOUSE_INPUT), raw);
-    }
-
-    #[test]
-    fn unicode_clipboard_survives_its_owner_without_touching_the_users_clipboard() {
-        const CHILD: &str = "KB_CLIPBOARD_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "term::windows::tests::unicode_clipboard_survives_its_owner_without_touching_the_users_clipboard",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        use windows_sys::Win32::System::DataExchange::*;
-        use windows_sys::Win32::System::Memory::*;
-        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-        use windows_sys::Win32::System::StationsAndDesktops::*;
-        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-        // Clipboard data is scoped to a window station. Isolate the entire test.
-        unsafe {
-            let original_station = GetProcessWindowStation();
-            let original_desktop = GetThreadDesktop(GetCurrentThreadId());
-            let station = CreateWindowStationW(
-                std::ptr::null(),
-                0,
-                windows_sys::Win32::Foundation::GENERIC_ALL,
-                std::ptr::null(),
-            );
-            assert!(!station.is_null(), "{}", std::io::Error::last_os_error());
-            assert_ne!(SetProcessWindowStation(station), 0);
-            let desktop = CreateDesktopW(
-                super::wide("kb-clipboard-test").as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
-                std::ptr::null(),
-            );
-            assert!(!desktop.is_null(), "{}", std::io::Error::last_os_error());
-            assert_ne!(SetThreadDesktop(desktop), 0);
-            let text = "caf\u{e9}\u{1f43e}";
-            super::copy(text).unwrap();
-            assert_ne!(OpenClipboard(std::ptr::null_mut()), 0);
-            let memory = GetClipboardData(CF_UNICODETEXT as u32);
-            assert!(!memory.is_null());
-            let pointer = GlobalLock(memory).cast::<u16>();
-            assert!(!pointer.is_null());
-            assert_eq!(std::slice::from_raw_parts(pointer, text.encode_utf16().count() + 1), super::wide(text));
-            GlobalUnlock(memory);
-            assert_ne!(CloseClipboard(), 0);
-            assert_ne!(SetThreadDesktop(original_desktop), 0);
-            assert_ne!(SetProcessWindowStation(original_station), 0);
-            assert_ne!(CloseDesktop(desktop), 0);
-            assert_ne!(CloseWindowStation(station), 0);
-        }
     }
 }

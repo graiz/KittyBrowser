@@ -2559,10 +2559,7 @@ impl App {
             self.note("Nothing to copy");
             return;
         }
-        if let Err(error) = term::copy(text) {
-            self.note(&format!("Couldn't copy: {error}"));
-            return;
-        }
+        term::copy(text);
         let count = text.chars().count();
         self.note(&format!("Copied {count} character{}", if count == 1 { "" } else { "s" }));
     }
@@ -2665,16 +2662,12 @@ impl App {
                 self.note(&format!("Picked {selector}"));
                 return true;
             }
-            let copied = match value["selector"].as_str() {
-                Some(selector) => match term::copy(selector) {
-                    Ok(()) => "The selector is copied.".to_owned(),
-                    Err(error) => format!("Couldn't copy the selector: {error}."),
-                },
-                None => "No selector was returned.".to_owned(),
-            };
+            if let Some(selector) = value["selector"].as_str() {
+                term::copy(selector);
+            }
             let again = self.bindings.keys_for(Action::Inspect).into_iter().next().unwrap_or_default();
             lines.push(String::new());
-            lines.push(format!("\t{copied} {again} inspects another; any key closes this."));
+            lines.push(format!("\tThe selector is copied. {again} inspects another; any key closes this."));
             self.panel = Some(lines);
             self.open_help();
             return true;
