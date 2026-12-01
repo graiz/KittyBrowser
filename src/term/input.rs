@@ -563,15 +563,14 @@ mod tests {
         let bytes = b"\x1b[65;30;97;1;0;1_\x1b[<0;12;3M\x1b[37;75;0;1;0;1_";
         let expected = parse(bytes);
         assert_eq!(expected.len(), 3);
-        for split in 1..bytes.len() {
+        // Except just after an Esc, which a read ending there means is the
+        // key; the Windows reader waits for more rather than end a read so.
+        for split in (1..bytes.len()).filter(|&split| bytes[split - 1] != 0x1b) {
             let mut parser = Parser::default();
             let mut events = parser.feed(&bytes[..split]);
             events.extend(parser.feed(&bytes[split..]));
             assert_eq!(events, expected, "split at {split}");
         }
-        let mut parser = Parser::default();
-        let events: Vec<_> = bytes.iter().flat_map(|byte| parser.feed(&[*byte])).collect();
-        assert_eq!(events, expected);
     }
 
     #[test]
