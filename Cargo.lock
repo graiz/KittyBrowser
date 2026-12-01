@@ -60,7 +60,7 @@ name = "kittybrowser"
 version = "0.3.0"
 dependencies = [
  "libc",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "png",
  "serde_json",
  "zune-jpeg",
