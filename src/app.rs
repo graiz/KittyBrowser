@@ -850,11 +850,8 @@ fn browse(
         if let Some(due) = app.glide.next_due(Instant::now()) {
             wait = wait.min(due.max(GLIDE_STEP.saturating_sub(app.glided.elapsed())));
         }
-        if let Some(splash_wait) = app
-            .splash
-            .as_ref()
-            .filter(|_| app.by_file || term::graphics() == term::Graphics::Sixel)
-            .and_then(|splash| splash.wait(app.loading))
+        if let Some(splash_wait) =
+            app.splash.as_ref().filter(|_| app.by_file).and_then(|splash| splash.wait(app.loading))
         {
             wait = wait.min(splash_wait);
         }
@@ -1236,9 +1233,7 @@ fn browse(
                 app.drawn_mark = term::mark();
             }
         }
-        if (app.by_file || term::graphics() == term::Graphics::Sixel)
-            && app.splash.as_ref().is_some_and(|splash| splash.due(app.loading))
-        {
+        if app.by_file && app.splash.as_ref().is_some_and(|splash| splash.due(app.loading)) {
             app.draw_splash();
         }
         app.move_cursor();
@@ -1811,13 +1806,7 @@ impl App {
         // Synchronized update, so the terminal shows the result in one go.
         let mut out = b"\x1b[?2026h".to_vec();
         let cell = self.cell();
-        let sixel = self.ascii.is_none() && term::graphics() == term::Graphics::Sixel;
-        let frame = (frame || sixel) && (self.splash.is_none() || self.committed);
-        if sixel {
-            self.help_rect = None;
-            self.menu_rect = None;
-            self.modal_rects.clear();
-        }
+        let frame = frame && (self.splash.is_none() || self.committed);
         if frame && self.splash.take().is_some() {
             crate::splash::Splash::remove(&mut out, 2);
         }

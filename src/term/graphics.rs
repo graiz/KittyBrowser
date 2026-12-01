@@ -19,10 +19,7 @@ static WIPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// Append the escape that drops every image, their data too.
 pub fn delete_all(out: &mut Vec<u8>) {
     WIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    match super::graphics() {
-        super::Graphics::Kitty => out.extend_from_slice(DELETE),
-        super::Graphics::Sixel => out.extend_from_slice(b"\x1b[2J"),
-    }
+    out.extend_from_slice(DELETE);
 }
 
 /// How many times every image has been dropped.

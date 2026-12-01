@@ -221,30 +221,28 @@ impl MouseState {
     }
 }
 
-pub fn draws_graphics(limit: Duration) -> Option<bool> {
+/// Ask the console `query` with input in raw mode, as `super::ask` does on
+/// Unix, and read its replies until `graphics_answer` can tell what they
+/// say, or `limit` passes. `None` when kb isn't in a console.
+pub fn ask(query: &[u8], limit: Duration) -> Option<Vec<u8>> {
     enter_raw().ok()?;
-    super::write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    super::write(query);
     let mut answer = Vec::new();
     let deadline = Instant::now() + limit;
-    let result = loop {
-        if let Some(kind) = super::graphics_kind(&answer) {
-            if let Some(kind) = kind {
-                super::set_graphics(kind);
-            }
-            break Some(kind.is_some());
+    while super::graphics_answer(&answer).is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
         }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        let mut buf = [0u8; 512];
-        match read_input(&mut buf, Duration::from_millis(50)) {
+        let mut buf = [0u8; 256];
+        match read_input(&mut buf, left) {
             Ok(Some(n)) => answer.extend_from_slice(&buf[..n]),
             Ok(None) => {}
-            Err(_) => break None,
+            Err(_) => break,
         }
-    };
+    }
     restore();
-    result
+    Some(answer)
 }
 
 struct ClipboardWindow(HWND);
