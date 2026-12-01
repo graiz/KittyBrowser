@@ -63,8 +63,15 @@ pub struct Dialog {
     field_at: Option<(usize, usize)>,
 }
 
-/// The id of kb's own question, whether to quit: no page asks it.
+/// The ids of kb's own questions, which no page asks: whether to quit, and
+/// whether to draw in kitty graphics where they may not fully work.
 pub const QUIT: u64 = u64::MAX;
+pub const KITTY: u64 = u64::MAX - 1;
+
+/// Whether a question is kb's own, not a page's.
+pub fn is_kbs(id: u64) -> bool {
+    id == QUIT || id == KITTY
+}
 
 /// How Chrome names a page in its dialogs: "example.com says", and "This
 /// page says" for a file or anything without a host.
@@ -100,6 +107,18 @@ impl Dialog {
             Dialog::new(QUIT, Kind::Confirm, "", "Quit KittyBrowser? Its windows close; sign-ins are kept.", "");
         dialog.title = "KittyBrowser".to_owned();
         dialog.ok = "Quit";
+        dialog
+    }
+
+    /// kb's own question before drawing in kitty graphics in a terminal
+    /// where they may not fully work, with what goes wrong there.
+    pub fn kitty(terminal: &str, trouble: &str) -> Dialog {
+        let message = format!("Kitty graphics may not fully work in {terminal}: {trouble}. Switch anyway?");
+        let mut dialog = Dialog::new(KITTY, Kind::Confirm, "", &message, "");
+        dialog.title = "Kitty graphics mode".to_owned();
+        dialog.ok = "Switch";
+        // Enter keeps what works.
+        dialog.on_ok = false;
         dialog
     }
 
@@ -225,13 +244,15 @@ impl Dialog {
             end = cancel_cols.start;
             self.buttons.push((cancel_row, cancel_cols, false));
         }
+        // The button Enter presses, by name.
         let hint = match self.kind {
-            Kind::Alert => "Enter OK",
-            Kind::BeforeUnload => "Enter leaves · Esc stays",
-            _ => "Enter OK · Esc Cancel",
+            Kind::Alert => "Enter OK".to_owned(),
+            Kind::BeforeUnload => "Enter leaves · Esc stays".to_owned(),
+            _ if self.on_ok => format!("Enter {} · Esc Cancel", self.ok),
+            _ => "Enter or Esc Cancel".to_owned(),
         };
-        if text_width_of(hint) + 1 < end.saturating_sub(left) {
-            canvas.put(row, left, hint, Style::Dim);
+        if text_width_of(&hint) + 1 < end.saturating_sub(left) {
+            canvas.put(row, left, &hint, Style::Dim);
         }
         (canvas, cursor)
     }
@@ -330,8 +351,25 @@ mod tests {
         assert!(canvas.line(3).contains("Quit KittyBrowser?"));
         let buttons = canvas.line(canvas.height - 4);
         assert!(buttons.contains("Quit") && buttons.contains("Cancel"), "{buttons}");
+        assert!(buttons.contains("Enter Quit · Esc Cancel"), "{buttons}");
         assert_eq!(press(&mut quit, KeyCode::Esc), Outcome::Answer(false, None));
         assert_eq!(press(&mut quit, KeyCode::Enter), Outcome::Answer(true, None));
+    }
+
+    #[test]
+    fn kitty_graphics_mode_is_asked_with_what_goes_wrong_and_enter_keeps_what_works() {
+        let mut kitty = Dialog::kitty("WezTerm", "menus show through");
+        assert_eq!(kitty.id, KITTY);
+        assert!(is_kbs(KITTY) && is_kbs(QUIT) && !is_kbs(7));
+        let (canvas, _) = kitty.layout(80, 24);
+        assert!(canvas.line(1).contains("Kitty graphics mode"));
+        assert!(canvas.line(3).contains("may not fully work in WezTerm: menus"), "{}", canvas.line(3));
+        let buttons = canvas.line(canvas.height - 4);
+        assert!(buttons.contains("Switch") && buttons.contains("Cancel"), "{buttons}");
+        // The hint says what Enter does here.
+        assert!(buttons.contains("Enter or Esc Cancel"), "{buttons}");
+        assert_eq!(press(&mut kitty, KeyCode::Enter), Outcome::Answer(false, None));
+        assert_eq!(press(&mut kitty, KeyCode::Esc), Outcome::Answer(false, None));
     }
 
     #[test]

@@ -13,10 +13,10 @@
 
 A real web browser in a terminal pane. kb drives headless Chrome and draws
 each page as pixels with the
-[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
-or [Sixel](https://en.wikipedia.org/wiki/Sixel) in Windows Terminal,
-so you see the actual layout, fonts and images, not a text approximation, and
-you can click, scroll, type, find, zoom and copy in it.
+[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
+or with sixel where the terminal has that instead, so you see the actual
+layout, fonts and images, not a text approximation, and you can click,
+scroll, type, find, zoom and copy in it.
 
 <p align="center">
   <img src="assets/demo.gif" alt="In Ghostty, typing kb https://news.ycombinator.com/ opens Hacker News in the pane; splitting the window opens the kittybrowser GitHub page and a Wikipedia article beside it" width="800">
@@ -33,10 +33,9 @@ kb ctl check                    # from another pane: is the page healthy?
 kb skill install                # teach Claude Code (or any agent with skills) to use it
 ```
 
-**Status:** early but usable, version 0.2. Used daily on macOS in Rex and
-Ghostty; the native Windows backend is tested with Edge and Windows Terminal.
-It should work in kitty and WezTerm, and it builds on Linux, but
-those haven't been tested yet. Reports are welcome, and if kb is useful to
+**Status:** early but usable, version 0.3. Used daily on macOS in Rex and
+Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
+work in kitty, and it builds on Linux, but those haven't been tested yet. Reports are welcome, and if kb is useful to
 you, a star helps other people find it.
 
 ## Quick start
@@ -60,25 +59,34 @@ Without Homebrew, see [Install](#install) for the install script and
 
 ## Requirements
 
-- **A terminal with the kitty graphics protocol or Sixel:**
-  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty),
-  [WezTerm](https://wezterm.org) or [Rex](https://www.superlogical.com).
-  Updated [Windows Terminal](https://aka.ms/terminal) supports Sixel.
-  Terminal.app doesn't support these graphics, and tmux, screen and Zellij
-  don't pass them through; kb can draw pages in characters there instead.
+- **A terminal with the kitty graphics protocol:**
+  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty)
+  or [Rex](https://www.superlogical.com). Where a terminal draws sixel
+  instead (Windows Terminal, foot, xterm, mlterm), kb draws pages in sixel:
+  whole each frame, so slower, but still in pixels. In
+  [WezTerm](https://wezterm.org), which has both, kb uses sixel, because
+  WezTerm draws kitty images laid over each other wrong and slows down until
+  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. kb knows
+  WezTerm by `TERM_PROGRAM`, which ssh doesn't pass on: over ssh, start kb
+  with `KB_SIXEL=1` (and `KB_FORCE`, which means kitty graphics, isn't for
+  WezTerm). Inside
+  tmux, kb draws in sixel when the terminal has it and tmux passes it on.
+  Terminal.app, screen and Zellij get pages in characters (below).
 - **Chrome, Chromium, Edge or Brave**, installed where kb can find it, or
   named with `KB_CHROME`.
 - **Rust** (stable, from [rustup](https://rustup.rs)) only to build it from
   source; Homebrew and the install script use a prebuilt kb.
 
 `kb doctor` checks the first two. kb itself asks the terminal when it starts,
-and if it can't draw Kitty graphics or Sixel, says why and offers to draw pages in
-characters instead (ASCII mode): the page's text as text, wrapped where the
-page wraps it, and pictures in coloured blocks matched to Chrome's pixels a
-cell at a time; `KB_FORCE=1` skips the question. To see ASCII mode
-anywhere, Ctrl+click the ⋮ menu and choose ASCII mode, type `about:ascii`
-in the address field, or start kb with `KB_ASCII=1`. To go back, choose
-Exit ASCII mode in the ⋮ menu (no Ctrl needed), or type `about:ascii` again.
+and if it draws neither kitty graphics nor sixel, says why and offers to draw pages in
+characters instead (ASCII mode): the page's text as text, set in the
+terminal's own type so that it wraps where the terminal would, and pictures
+in coloured blocks matched to Chrome's pixels a cell at a time; hovering a
+picture shows its alt text. `KB_FORCE=1` skips the question. To see ASCII
+mode anywhere, choose ASCII mode in the ⋮ menu (under Select element), type
+`about:ascii` in the address field, or start kb with `KB_ASCII=1`. To go
+back, choose Exit ASCII mode in the same place, or type `about:ascii` again.
+`about:ascii-type` switches between the terminal's type and the page's own.
 
 ## Install
 
@@ -364,10 +372,13 @@ can't see or drive. See
 | `~/.kittybrowser/keys` | Key bindings; `kb keys` shows the format and what's bound |
 | `KB_CHROME` | The browser to run, if kb doesn't find one |
 | `KB_CHROME_ARGS` | Extra flags for Chrome, separated by spaces |
+| `KB_EXTENSIONS=1` | Let the browser load extensions; by default kb turns them off, including ones synced to a signed-in profile, and ones named with `--load-extension` in `KB_CHROME_ARGS` |
 | `KB_TRANSFER=pty` | Always send frames through the terminal, never by file |
 | `KB_TRANSFER=png` | Through the terminal, and each frame whole as a PNG: for a terminal that shows kb's page broken over ssh |
 | `KB_FORCE` | Start without asking the terminal whether it draws kitty graphics |
+| `KB_SIXEL` | Draw pages in sixel, as in a terminal without kitty graphics, without asking the terminal |
 | `KB_ASCII` | Draw pages in characters, as in a terminal without kitty graphics: the page's text as text, the rest in blocks; `KB_ASCII=letters` draws the rest in ASCII art, and `KB_ASCII=sextants` adds the finer 2 by 3 blocks where kb would leave them out |
+| `KB_ASCII_TYPE=off` | In ASCII mode, keep the page's own type instead of setting it in the terminal's |
 | `KB_HEADLESS_IDLE` | Seconds a headless kb (`kb --headless`) waits for a command before quitting by itself; default 600, and 0 for never |
 | `KB_LOG` | A file to append diagnostics to (sizes, frames, clicks) |
 
@@ -383,10 +394,19 @@ kb's data folder, and prints what to fix.
   makes typing into kb quicker.
 - **"no Chrome, Chromium, Edge or Brave found":** install one, or set
   `KB_CHROME`.
-- **"doesn't support the kitty graphics protocol":** kb asks the terminal
-  when it starts, and stops if the answer is no, as in Terminal, iTerm2 or
-  VS Code's terminal, or inside tmux, screen or Zellij. Run it in Ghostty,
-  kitty, WezTerm or Rex.
+- **"supports neither":** kb asks the terminal when it starts, and where it
+  draws neither kitty graphics nor sixel, as in Terminal or inside screen
+  or Zellij, offers to draw pages in characters. For pixels, run it in
+  Ghostty, kitty, WezTerm or Rex.
+- **Pages are slow to draw:** the terminal draws sixel but not kitty
+  graphics, so each frame goes whole (`kb doctor` says which). A terminal
+  with kitty graphics sends only what changed.
+- **In WezTerm, icons or menus look broken:** that is kitty graphics mode,
+  which WezTerm doesn't fully support. Choose Exit kitty graphics mode in
+  the ⋮ menu to go back to sixel.
+- **Inside tmux, the page looks zoomed in and soft:** tmux made the pane
+  before it learned the terminal's cell size, and scales kb's images up to
+  fit. Open a new tmux window or pane and start kb there.
 - **Nothing is drawn, or escape codes appear:** the terminal didn't answer
   kb's question in time (over a very slow link, say), and doesn't support
   the protocol either.

@@ -6,14 +6,46 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- kb's browser no longer loads extensions. Edge signs kb's profile in to
+  the user's account by itself and syncs their extensions into it, and
+  those opened pages of their own (Raycast's, Superhuman's), which kb showed
+  as extra windows. `KB_EXTENSIONS=1` lets them load.
+- kb draws pages in sixel where the terminal has sixel but not kitty
+  graphics (Windows Terminal, foot, xterm, mlterm), and inside tmux where
+  the terminal has it: each frame whole, so slower, but in pixels, with the
+  agent's pointer painted in. Kitty graphics still come first, and
+  characters last. `KB_SIXEL=1` draws in sixel anywhere it works. The
+  encoder started from the one in #34.
+- In WezTerm kb draws in sixel. WezTerm draws kitty images laid over each
+  other wrong (icons in fragments, menus see-through) and hung, in every
+  window, within seconds of an agent driving kb. Kitty graphics mode in the
+  ⋮ menu switches to kitty graphics anyway, with a warning.
 - kb runs in terminals without kitty graphics (Terminal.app, xterm, inside
   tmux), drawing each page in characters: the page's text as text, in its
   colours and wrapped where the page wraps it, and pictures in coloured
   blocks, each cell the block and two colours closest to Chrome's pixels.
   kb asks first; before, it said why it couldn't run and stopped. To see a
-  page this way in any terminal, Ctrl+click the ⋮ menu and choose ASCII
-  mode, or type `about:ascii` in the address field. To go back, the ⋮ menu
-  offers Exit ASCII mode (no Ctrl needed), or type `about:ascii` again.
+  page this way in any terminal, choose ASCII mode in the ⋮ menu (under
+  Select element), or type `about:ascii` in the address field. To go back,
+  the same item offers Exit ASCII mode, or type `about:ascii` again.
+- In ASCII mode the page's text is set in the terminal's type: a letter a
+  cell and a line a row, with margins, padding, table rows and pictures
+  rounded to whole rows. Lines break where the terminal would, text stays
+  on the page under it as it scrolls, and a drag selects the letters shown,
+  which are drawn the other way round as a terminal shows its selection.
+  On Wikipedia 90% of lines sit on the row grid, and on Hacker News all of
+  them, against about a third in the page's own type. `about:ascii-type`
+  or `KB_ASCII_TYPE=off` keeps the page's own type.
+- ASCII mode shows Chinese, Japanese and Korean text, two cells a letter,
+  keeps icon fonts' icons (Material Symbols, Font Awesome) as pictures
+  rather than their names, and no longer runs words together where the
+  page's source breaks a line (`decidedto`). Text under a cookie banner or
+  a sticky header is no longer drawn over it, and reading a page's text
+  takes up to half as long, so big pages (Stack Overflow) no longer fall
+  back to blurry blocks.
+- Hovering a picture in ASCII mode shows its alt text beside the mouse, or
+  an SVG's title, a `title`, or the label of a button that shows only an
+  icon.
 - Scrolling with a trackpad follows the finger. Terminals report a trackpad
   as a tick per row, and each tick used to move the page a whole row at
   once, a few times a second; now the page glides on from each tick at the

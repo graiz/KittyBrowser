@@ -9,7 +9,7 @@ keys, mouse, replies           DevTools messages
 terminal ──────────► app ◄────────────────── Chrome
    ▲                  │   navigate, resize, input
    │                  └────────────────────► Chrome
-   └── top bar (text) + page (kitty graphics) ◄── app
+   └── top bar (text) + page (kitty graphics, or sixel) ◄── app
 ```
 
 Three threads. One reads the terminal and decodes it into events; one reads
@@ -35,17 +35,66 @@ is what keeps a slow terminal from falling behind.
 
 ## Startup
 
-Before Chrome starts, kb asks the terminal whether it draws kitty graphics
-(`term::draws_graphics`): a query about a one-pixel image, then a request
+Before Chrome starts, kb asks the terminal how it draws pages
+(`term::graphics`): a query about a one-pixel kitty image, then a request
 for its attributes (DA1). Every terminal answers DA1, and answers in order,
-so a DA1 reply with no graphics reply before it means no. kb then says
+so a DA1 reply with no graphics reply before it means no kitty graphics.
+Kitty graphics come first; failing them, a 4 among the DA1 attributes
+means sixel, and kb draws pages in sixel (see "Sixel" below). With
+neither, kb says
 why (naming tmux, screen or Zellij when it is inside one) and asks whether
 to draw pages in characters instead (see "Characters" below); Enter means
 yes, and no exits as before. It waits 1.5 s at most (`kb doctor` waits 5). With
 no answer by then, as over a slow link, kb goes ahead as if the answer were
 yes. It asks last, just before entering raw mode, so replies that come
 later are read and ignored by the input thread instead of being left for
-the shell when a later step fails. `KB_FORCE=1` skips the question.
+the shell when a later step fails. `KB_FORCE=1` skips the question, and
+`KB_SIXEL=1` skips it for sixel.
+
+## Sixel (`src/term/sixel.rs`)
+
+Sixel has no stored images and no placements, so where kitty graphics move
+what scrolled and send only what changed, each frame is sent whole. It is
+scaled to the pane's pixels, given a palette of its own (median cut, at most
+255 colours; most pages have fewer, and keep them exactly), and written in
+sixel display mode (DECSDM, `?80h`), which puts the image at the top left
+without scrolling the screen when it reaches the bottom row. The rows above
+the page are part of the image, left transparent, and the bar is drawn over
+them. A frame covers every box drawn on the page, so after one they are drawn
+again; a box that closes blanks its cells, taking the pixels with them, so
+the frame is drawn again then too. The logo is a kitty image and isn't
+shown. The agent's pointer is painted into the frame as it is encoded:
+`SixelPage` keeps the last frame decoded, so moving the pointer re-encodes
+without decoding Chrome's PNG again. Each move sends the whole frame, so in
+sixel the pointer doesn't wiggle while it waits; it is drawn again only
+while it drifts to a point or fades, at most ten times a second.
+
+WezTerm answers for both kitty graphics and sixel, and kb uses sixel there
+(`Support::best`). WezTerm draws a kitty image laid over cells that already
+hold one wrong, cut into pieces, and each such placement costs it more
+memory and time until it stops answering, in every window. kb lays images
+over the page all the time (what changed, what scrolled, the pointer), so
+icons came out in fragments and an agent driving kb hung WezTerm within
+seconds. Whole frames by sixel have nothing laid over anything. Kitty
+graphics mode in the ⋮ menu (offered where a terminal has both) switches to
+kitty graphics; in WezTerm it first asks, in kb's own dialog, and then
+sends whole frames only, with the pointer hidden.
+
+Inside tmux (`TMUX` set), which passes sixel on when the terminal has it,
+things differ. tmux answers the question about sixel itself, yes whether
+or not the terminal it runs in has it, so kb also asks tmux
+(`#{client_termfeatures}`) and takes sixel only if that lists it. tmux has
+no display mode and puts an image at the cursor, so each image is placed
+where it goes and the bar's rows aren't part of it. It deletes an image
+when text is written on any row the image covers, beside it too, so with a
+box open the page is drawn as bands of the rows no box is on (`pieces`),
+and drawn again when a box opens, closes or moves; on a box's rows only
+the box shows. And tmux keeps a row free below every image, scrolling the
+pane to make one, which would put the image under the bar; so the page's
+last row of cells is left out (cropped, not squeezed). tmux sizes images
+by its own idea of the pane's cell and scales them to the terminal's, and
+a pane made before tmux heard the terminal's cell size keeps 8 by 16; kb
+draws by the cell tmux reports, so the page fits, enlarged.
 
 ## Engine (`src/engine/`)
 
@@ -308,22 +357,41 @@ default. Things to try next:
 ### Characters (`ascii.rs`)
 
 In a terminal that can't draw images, with `KB_ASCII` set, or after ASCII
-mode is chosen in the ⋮ menu (shown when it is opened with Ctrl held; once
-on, the plain menu offers Exit ASCII mode) or `about:ascii` is typed in the
-address field, each frame is drawn in
+mode is chosen in the ⋮ menu (after Select element; once on, the same item
+offers Exit ASCII mode) or `about:ascii` is typed in the address field,
+each frame is drawn in
 characters instead. This is a branch in `App::draw` beside `PageImage`,
 which it shares nothing with but the decoder.
+
+Before the text is read, `terminal_type` sets the page's type to the
+terminal's: a monospace face sized so that a letter is one cell wide and a
+line one row high, wide letters (CJK) in an installed face scaled to two
+cells, and icon fonts left in their own face. Laid out so, the page breaks
+its lines where the terminal would and puts a letter in each cell. Blocks'
+margins and padding, table rows and the space between them are rounded to
+whole rows, and pictures and tables made whole rows by their bottom
+margins, so that every line of text sits the same way in its row and
+scrolling by whole rows keeps it on the page under it. A mouse over a
+drawn letter is then over that letter in the page, so a drag selects what
+is shown. `about:ascii-type` (or `KB_ASCII_TYPE=off`) keeps the page's own
+type instead.
 
 The page's text is printed as text. `READ_TEXT`, run in the page at most
 every 100 ms while frames come, returns each line of each text node in view,
 open shadow roots included, as the page wrapped it: its letters, its
-colour and its box, in document coordinates (viewport ones in fixed
-boxes). Text under something painted (a background, a picture) is left
-out, but not text under a transparent element: pages stretch links over
-whole cards to make them clickable. Text kept for screen readers (clipped
-to a pixel) is left out too. A page the script can't read in 40 ms is
-drawn from its pixels alone, its text shown again, until a try 5 seconds
-later.
+colour, its box, in document coordinates (viewport ones in fixed boxes),
+and which of its letters are selected, which are drawn the other way
+round. A line's end is found by halving, as its letters share a top, so a
+line costs a few boxes rather than one a letter. Collapsed white space
+(a newline in the source) is a space. Text under something painted (a
+background, a picture) is left out, but not text under a transparent
+element: pages stretch links over whole cards to make them clickable. The
+page's text under a floating box (a cookie banner, a sticky header) is
+left out line by line, and letter by letter at the box's edge; the boxes
+are found from the text in them. Text kept for screen readers (clipped to
+a pixel) and icon fonts' letters are left out too. A page the script
+can't read in 40 ms is drawn from its pixels alone, its text shown again,
+until a try 5 seconds later.
 Each frame carries the scroll it was drawn at (`Chrome::frame_scroll`), so
 the lines stay on the page as it scrolls between readings. A line starts in
 the cell where the page starts it, on the row through its middle, with one
@@ -332,9 +400,10 @@ page's, but lines break where the page breaks them. A line that runs long
 stops where the next text on its row starts, and one that follows another
 straight on (a link in a sentence) goes on after it. Text scrolls by whole
 rows, the scroll rounded to the nearest cell, so that lines at different
-heights in their cells move together instead of one after another. Only characters one cell wide are printed
-(no controls, no CJK or emoji), so page text can't move the cursor or
-drive the terminal. The script also hides the page's own text
+heights in their cells move together instead of one after another. Only
+characters one or two cells wide are printed (no controls, emoji or text
+written right to left), so page text can't move the cursor or drive the
+terminal; a wide letter is sent once for its two cells. The script also hides the page's own text
 (`-webkit-text-fill-color: transparent`, from a constructed sheet a
 content security policy can't refuse) so frames show what is behind it;
 `SHOW_TEXT` puts it back when the page goes back to pixels.
@@ -362,6 +431,9 @@ terminal that can't may lack them in its font, so there they need
 The page is in the cells themselves, not an image under them, so a box or
 menu that closes can't leave blanks for the page to show through:
 `App::uncover` draws the page's cells there again from what was last sent.
+Hovering a picture shows what the page says of it in a box beside the
+mouse (its alt text, an SVG's title, a `title`, an icon button's label),
+read by the same script that finds the pointer's shape.
 The agent's pointer and the logo are images, and aren't drawn.
 
 ### Size (`size.rs`)
@@ -727,8 +799,8 @@ cause of the clicks that don't arrive.
 - Should instances share one Chrome, so they share logins?
 - Does replacing the image by id flicker in any terminal?
 - Is a persistent background Chrome acceptable, to hide its startup cost?
-- Over ssh, layers have been checked in Ghostty and Rex. Do kitty and
-  WezTerm keep images after their last placement is deleted, as layers
-  expect?
+- Over ssh, layers have been checked in Ghostty and Rex. Does kitty keep
+  images after their last placement is deleted, as layers expect? (WezTerm
+  can't take layers at all, and gets sixel: see "Sixel" and issue #37.)
 - What does "super fast" mean in numbers? Proposed: under 300 ms to first
   paint with a warm engine, under 30 ms from scroll key to new frame.

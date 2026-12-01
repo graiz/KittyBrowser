@@ -15,8 +15,9 @@ use crate::term::ascii::{AsciiPage, Style, Text};
 use crate::term::cursor::{self, AgentCursor};
 use crate::term::input::{Button, Event, Key, KeyCode, Mouse, MouseKind, Parser};
 use crate::term::page::{PageImage, Route};
+use crate::term::sixel::SixelPage;
 use crate::term::size::{self, Window};
-use crate::term::{self, graphics};
+use crate::term::{self, graphics, Graphics, Support};
 use crate::ui::{self, AddressBar, Edit, Hit};
 use std::fs::File;
 use std::io::Write;
@@ -47,10 +48,23 @@ const SHADE_AGE: Duration = Duration::from_millis(500);
 
 /// Find the element under a point and the pointer it calls for, as CSS
 /// names it: what the page asks for, or where it says `auto`, a text cursor
-/// over text and fields and an arrow elsewhere.
-const POINTER: &str = "((x, y) => { let e = document.elementFromPoint(x, y); \
+/// over text and fields and an arrow elsewhere. With `tips`, after a
+/// newline, what the page says of what is there that a picture drawn in
+/// characters can't: a picture's alt text, an SVG's title or label, a
+/// `title`, or the label of a button or link that shows only an icon.
+const POINTER: &str = "((x, y, tips) => { let e = document.elementFromPoint(x, y); \
   while (e && e.shadowRoot) { const i = e.shadowRoot.elementFromPoint(x, y); if (!i || i === e) break; e = i; } \
   if (!e) return 'default'; \
+  const said = v => (v || '').replace(/\\s+/g, ' ').trim().slice(0, 300); \
+  const tip = () => { for (const h of document.elementsFromPoint(x, y).slice(0, 8)) \
+    for (let el = h, k = 0; el && k < 4; el = el.parentElement, k++) { \
+      if (el.matches('img, area, input[type=image]') && said(el.alt)) return said(el.alt); \
+      if (el.localName === 'svg') { const t = el.querySelector(':scope > title'); \
+        if (said(t && t.textContent) || said(el.getAttribute('aria-label'))) return said(t && t.textContent) || said(el.getAttribute('aria-label')); } \
+      if (said(el.getAttribute('title'))) return said(el.getAttribute('title')); \
+      if (el.matches('a, button, [role=button]') && !said(el.textContent) && said(el.getAttribute('aria-label'))) return said(el.getAttribute('aria-label')); } \
+    return ''; }; \
+  const shape = (() => { \
   const c = getComputedStyle(e).cursor.split(',').pop().trim(); \
   if (c !== 'auto') return c; \
   if (e.isContentEditable || e.matches('textarea, input:not([type=button], [type=submit], [type=reset], \
@@ -58,7 +72,9 @@ const POINTER: &str = "((x, y) => { let e = document.elementFromPoint(x, y); \
   const r = document.caretRangeFromPoint && document.caretRangeFromPoint(x, y); \
   if (r && r.startContainer.nodeType === 3) { const t = document.createRange(); t.selectNodeContents(r.startContainer); \
     for (const b of t.getClientRects()) if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) return 'text'; } \
-  return 'default'; })";
+  return 'default'; })(); \
+  const said_there = tips ? tip() : ''; \
+  return said_there ? shape + '\\n' + said_there : shape; })";
 
 /// The pointer shapes terminals know, by their CSS names.
 const POINTERS: &[&str] = &[
@@ -182,6 +198,10 @@ const DESCRIBE: &str = r#"(function() { const el = this, s = getComputedStyle(el
 
 /// How long the address field stays orange after an agent's last command.
 const DRIVEN: Duration = Duration::from_secs(10);
+/// In sixel the whole frame is sent again to move the agent's pointer, so
+/// it moves at most ten times a second, not thirty, and only while it is
+/// on its way somewhere or fading.
+const SIXEL_POINTER_GAP: Duration = Duration::from_millis(100);
 
 /// How long `kb ctl pick` waits for the user: at most a minute, so that the
 /// answer comes before `kb ctl` stops waiting for it.
@@ -339,7 +359,35 @@ const FALLBACK_CELL: (u32, u32) = (16, 34);
 /// In characters, the least time between readings of the page's text, and
 /// how long to wait for one.
 const TEXT_GAP: Duration = Duration::from_millis(100);
+/// How long after a key, click or scroll the text is read again with no
+/// frame: long enough for the glide that carries a scroll on.
+const TEXT_AFTER_INPUT: Duration = Duration::from_secs(1);
+/// How long the letters wait for a frame before following the scroll the
+/// text was read at.
+const TEXT_SCROLL_WAIT: Duration = Duration::from_millis(120);
 const TEXT_WAIT: Duration = Duration::from_secs(2);
+
+/// What to take the terminal to draw: kitty graphics with KB_FORCE, sixel
+/// with KB_SIXEL (neither asks), or what it answers; one that doesn't
+/// answer is taken to draw kitty graphics.
+fn choose_support(force: bool, sixel: bool, ask: impl FnOnce() -> Option<Support>) -> Support {
+    let kitty = Support { kitty: true, sixel: false };
+    if force {
+        kitty
+    } else if sixel {
+        Support { kitty: false, sixel: true }
+    } else {
+        ask().unwrap_or(kitty)
+    }
+}
+
+/// Whether box `over` covers all of `rect`.
+fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
+    over.col <= rect.col
+        && over.row <= rect.row
+        && rect.col + rect.width <= over.col + over.width
+        && rect.row + rect.height <= over.row + over.height
+}
 
 /// Append a line to the file named by KB_LOG, if set. For diagnosing
 /// terminals: what size was detected, what frames arrived, where clicks went.
@@ -397,19 +445,40 @@ struct App {
     file_query: Option<std::path::PathBuf>,
     /// The page's image on the screen.
     page: PageImage,
-    /// Whether the terminal draws kitty graphics, or said it doesn't.
+    /// Whether the terminal draws images, kitty or sixel, or said it doesn't.
     graphics: bool,
+    /// The page drawn as sixel images, whole each frame: where the
+    /// terminal draws sixel but not kitty graphics, in WezTerm, with
+    /// KB_SIXEL, or after Exit kitty graphics mode.
+    sixel: Option<SixelPage>,
+    /// What the terminal said it can draw, for the ⋮ menu to offer a choice
+    /// where it has both.
+    support: Support,
+    /// Whether kb runs in WezTerm, which draws kitty images laid over each
+    /// other wrong, and hangs on the agent's pointer moving over the page.
+    wezterm: bool,
+    /// In sixel, the cells blanked as boxes were drawn again or went away
+    /// since the frame: blanking them wiped the page's pixels there too, so
+    /// where no box covers them any more, the frame is drawn again.
+    uncovered: std::cell::RefCell<Vec<ui::Rect>>,
+    /// Under tmux, the boxes the last sixel frame was drawn around.
+    sixel_holes: Vec<ui::Rect>,
     /// The page drawn in characters in place of the image: in a terminal
     /// that can't draw images, with KB_ASCII, or after about:ascii.
     ascii: Option<AsciiPage>,
     /// How far the page was scrolled in the newest frame, in CSS pixels,
     /// to keep the page's letters on it.
     frame_scroll: (f64, f64),
+    /// When the scroll in `frame_scroll` came with a frame.
+    frame_at: Instant,
     /// In characters: whether frames have come since the page's text was
     /// last read, when it was asked for, and the request in flight.
     text_wanted: bool,
     text_asked: Instant,
     text_request: Option<u64>,
+    /// In characters: whether the page's type is set to the terminal's,
+    /// a letter a cell (experimental; about:ascii-type, KB_ASCII_TYPE=off).
+    terminal_type: bool,
     /// Whether frames go through the pty only whole (`KB_TRANSFER=png`).
     png_only: bool,
     /// Browser zoom: 1 is 100%. It scales the device pixels per CSS pixel,
@@ -433,6 +502,9 @@ struct App {
     focused: bool,
     /// When the user or an agent last did something.
     last_input: Instant,
+    /// When the page was last acted on: a key, a click, a scroll, a drag
+    /// or a command, not the mouse passing over it.
+    last_action: Instant,
     /// Keeps each scroll on one axis.
     rails: crate::scroll::Rails,
     /// Spreads scrolls down over time.
@@ -457,6 +529,17 @@ struct App {
     /// The request for the pointer shape under the mouse, and where to ask
     /// next once it is answered.
     pointer_request: Option<u64>,
+    /// In characters: the cell the mouse is over, what the page says of
+    /// what is there (`POINTER`'s tip), and where that tip was drawn.
+    hover_cell: (u16, u16),
+    tip: Option<String>,
+    tip_rect: Option<ui::Rect>,
+    /// When the pointer was last asked about, and the tip last taken away.
+    pointer_asked: Instant,
+    tip_cleared: Instant,
+    /// The scroll the text was read at, and when, waiting for a frame that
+    /// may still come with it: used only if none has come by TEXT_SCROLL_WAIT.
+    text_scroll: Option<((f64, f64), Instant)>,
     pointer_next: Option<(f64, f64)>,
     pointer: String,
     /// The terminal's text and background colours, once it has said.
@@ -524,10 +607,16 @@ pub fn run(options: Options) -> Result<(), String> {
     // Asked last, just before raw mode, with nothing left that can fail:
     // when the terminal answers too late for the question, kb's input
     // reader takes the replies instead of the shell.
-    // One that says it can't draw images can have the page in characters,
-    // if the user says so (or asked for it with KB_ASCII).
-    let graphics = std::env::var_os("KB_FORCE").is_some() || term::draws_graphics(crate::doctor::ASK_KB) != Some(false);
-    if !graphics && std::env::var_os("KB_ASCII").is_none() && !crate::doctor::ask_for_ascii() {
+    // Kitty graphics where the terminal has them (but sixel first in
+    // WezTerm), then sixel, then (if the user says so, or asked for it with
+    // KB_ASCII) the page in characters. One that doesn't answer is taken to
+    // draw kitty graphics.
+    let support =
+        choose_support(std::env::var_os("KB_FORCE").is_some(), std::env::var_os("KB_SIXEL").is_some(), || {
+            term::graphics(crate::doctor::ASK_KB)
+        });
+    let drawing = support.best(term::in_wezterm());
+    if drawing == Graphics::Text && std::env::var_os("KB_ASCII").is_none() && !crate::doctor::ask_for_ascii() {
         claim.socket.remove();
         // Explained already; main has nothing to add.
         return Err(String::new());
@@ -539,7 +628,7 @@ pub fn run(options: Options) -> Result<(), String> {
         hook(info);
     }));
     let socket = claim.socket.clone();
-    let result = browse(options, &profile, window, claim, graphics);
+    let result = browse(options, &profile, window, claim, drawing, support);
     socket.remove();
     term::leave();
     result
@@ -550,8 +639,11 @@ fn browse(
     profile: &std::path::Path,
     window: Window,
     claim: control::Claim,
-    graphics: bool,
+    drawing: Graphics,
+    support: Support,
 ) -> Result<(), String> {
+    let graphics = drawing != Graphics::Text;
+    let sixel = drawing == Graphics::Sixel;
     let (tx, rx) = mpsc::channel();
     let instance = control::id().unwrap_or_default();
     let commands = tx.clone();
@@ -648,22 +740,33 @@ fn browse(
         file_query: None,
         page: Default::default(),
         graphics,
+        sixel: sixel.then(SixelPage::default),
+        support,
+        // Only where it answered for both: a terminal started from a
+        // WezTerm shell inherits TERM_PROGRAM.
+        wezterm: support.kitty && support.sixel && term::in_wezterm(),
+        uncovered: Default::default(),
+        sixel_holes: Vec::new(),
         ascii,
         frame_scroll: (0.0, 0.0),
+        frame_at: Instant::now(),
         text_wanted: false,
         text_asked: Instant::now(),
         text_request: None,
+        terminal_type: std::env::var("KB_ASCII_TYPE").map_or(true, |v| v != "off"),
         png_only: false,
         zoom: 1.0,
         fit_request: None,
         help: false,
         help_rect: None,
         instance,
-        splash: if ascii_at_start { None } else { crate::splash::Splash::new() },
+        // The logo is a kitty image.
+        splash: if ascii_at_start || sixel { None } else { crate::splash::Splash::new() },
         committed: false,
         started: Instant::now(),
         focused: true,
         last_input: Instant::now(),
+        last_action: Instant::now(),
         rails: Default::default(),
         glide: Default::default(),
         glide_at: WheelAt::default(),
@@ -676,6 +779,12 @@ fn browse(
         bindings: Bindings::load(crate::data_dir().ok().map(|dir| dir.join("keys"))),
         notice: None,
         pointer_request: None,
+        hover_cell: (0, 0),
+        tip: None,
+        tip_rect: None,
+        pointer_asked: Instant::now(),
+        tip_cleared: Instant::now(),
+        text_scroll: None,
         pointer_next: None,
         pointer: "default".to_owned(),
         term_fg: None,
@@ -716,8 +825,9 @@ fn browse(
     match std::env::var("KB_TRANSFER").as_deref() {
         Ok("png") => app.png_only = true,
         Ok("pty") => {}
-        _ if app.graphics && term::graphics() == term::Graphics::Kitty => app.file_query = graphics::ask_about_files(),
-        _ => {}
+        // Files are a kitty graphics transfer; sixel goes through the pty.
+        _ if !app.graphics || app.sixel.is_some() => {}
+        _ => app.file_query = graphics::ask_about_files(),
     }
     app.chrome.hold_acks();
     app.chrome.start_screencast();
@@ -751,6 +861,10 @@ fn browse(
         if app.agent_last.is_some() {
             wait = wait.min(cursor::FRAME_GAP);
         }
+        // A drawing held back for the terminal goes as soon as it can.
+        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
+            wait = Duration::ZERO;
+        }
         match rx.recv_timeout(wait) {
             Ok(message) => messages.push(message),
             Err(RecvTimeoutError::Timeout) => {}
@@ -765,6 +879,21 @@ fn browse(
             matches!(message, Msg::Control(_) | Msg::Term(Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
         }) {
             app.last_input = Instant::now();
+        }
+        // What can move the page: not the mouse passing over it.
+        if messages.iter().any(|message| match message {
+            // A command that only reads (status, text) acts on nothing.
+            Msg::Control(request) => {
+                crate::commands::find(&request.command).is_none_or(|c| c.effect != crate::commands::Effect::Reads)
+            }
+            Msg::Term(Event::Key(_) | Event::Paste(_)) => true,
+            Msg::Term(Event::Mouse(mouse)) => mouse.kind != MouseKind::Move || mouse.button.is_some(),
+            _ => false,
+        }) {
+            app.last_action = Instant::now();
+            // A tip is for what the mouse rests on, which a key, a command
+            // or a scroll may have moved from under it.
+            app.clear_tip();
         }
         let mut messages = messages.into_iter().enumerate().peekable();
         while let Some((index, message)) = messages.next() {
@@ -948,6 +1077,15 @@ fn browse(
                         if app.text_request == Some(id) {
                             app.text_request = None;
                             let text = message["result"]["result"]["value"].as_str().and_then(Text::parse);
+                            // The text is drawn where the page was when it was
+                            // read, which a scroll over plain text may send no
+                            // frame to say; but never over a frame that came
+                            // since it was asked for, which is newer.
+                            if let Some(scroll) = text.as_ref().and_then(Text::scroll) {
+                                if app.frame_at < app.text_asked && scroll != app.frame_scroll {
+                                    app.text_scroll = Some((scroll, Instant::now()));
+                                }
+                            }
                             if let Some(ascii) = &mut app.ascii {
                                 ascii.set_text(text);
                                 new_frame = true;
@@ -988,6 +1126,8 @@ fn browse(
                             if fits && app.frame.as_deref() != Some(png.as_str()) {
                                 app.frame = Some(png);
                                 app.frame_scroll = app.chrome.frame_scroll();
+                                app.frame_at = Instant::now();
+                                app.text_scroll = None;
                                 app.text_wanted = true;
                                 app.frames += 1;
                                 // The blank page that comes first stays under the logo.
@@ -1073,6 +1213,17 @@ fn browse(
         if app.glided.elapsed() >= GLIDE_STEP {
             app.glide();
         }
+        // The page scrolled with no frame to say so, for a while now: plain
+        // text on white, whose pixels didn't change. A frame that is only
+        // late would have come by now, with pixels to match.
+        if let Some((scroll, at)) = app.text_scroll {
+            // Frames come at most every frame_gap: the wait is past that.
+            if at.elapsed() >= app.frame_gap() + TEXT_SCROLL_WAIT {
+                app.text_scroll = None;
+                app.frame_scroll = scroll;
+                new_frame = true;
+            }
+        }
         // While the terminal is still taking the last frame, hold this
         // drawing back; when it is ready (`Msg::Written`), it gets the
         // latest frame, not every frame that came meanwhile.
@@ -1157,6 +1308,10 @@ impl App {
         }
         self.help_rect = None;
         self.modal_rects.clear();
+        self.uncovered.borrow_mut().clear();
+        if let Some(sixel) = &mut self.sixel {
+            sixel.forget();
+        }
     }
 
     fn page_rows(&self) -> u16 {
@@ -1300,9 +1455,8 @@ impl App {
             (
                 "frames",
                 match (self.by_file, self.png_only) {
-                    _ if term::graphics() == term::Graphics::Sixel => {
-                        "Sixel, whole palette-compressed frames".to_owned()
-                    }
+                    _ if self.ascii.is_some() => "in characters (ASCII mode)".to_owned(),
+                    _ if self.sixel.is_some() => "as sixel, each frame whole".to_owned(),
                     (_, true) => "through the pty, whole PNG frames (KB_TRANSFER=png)".to_owned(),
                     (true, false) => "by file, what moved or changed".to_owned(),
                     (false, false) => "through the pty, what moved or changed".to_owned(),
@@ -1352,6 +1506,7 @@ impl App {
         // The splash paints the pane black, help, dialogs and all.
         self.help_rect = None;
         self.modal_rects.clear();
+        self.tip_rect = None;
         self.render_help(&mut out);
         self.render_menu(&mut out);
         self.render_modal(&mut out);
@@ -1364,8 +1519,19 @@ impl App {
     /// is in the cells themselves, so it is drawn there again.
     fn uncover(&self, out: &mut Vec<u8>, rect: ui::Rect) {
         ui::blank(out, rect);
+        if self.sixel.is_some() && self.ascii.is_none() {
+            self.uncovered.borrow_mut().push(rect);
+        }
         if let Some(ascii) = &self.ascii {
-            ascii.repaint(out, rect);
+            // The boxes still drawn, which a wide letter at the edge mustn't
+            // be written over.
+            let drawn: Vec<ui::Rect> = [self.help_rect, self.tip_rect, self.menu_rect]
+                .into_iter()
+                .flatten()
+                .chain(self.modal_rects.iter().copied())
+                .filter(|other| *other != rect)
+                .collect();
+            ascii.repaint(out, rect, &drawn);
         }
     }
 
@@ -1378,7 +1544,8 @@ impl App {
         }
         self.ascii = match self.ascii.take() {
             Some(_) => {
-                self.chrome.evaluate(crate::term::ascii::SHOW_TEXT);
+                self.chrome.evaluate_everywhere(crate::term::ascii::PLAIN_TYPE);
+                self.chrome.evaluate_everywhere(crate::term::ascii::SHOW_TEXT);
                 None
             }
             None => Some(AsciiPage::new(Style::Blocks { sextants: true })),
@@ -1392,19 +1559,115 @@ impl App {
         self.draw(true);
     }
 
+    /// Kitty graphics mode from the ⋮ menu, where the terminal has both
+    /// kitty graphics and sixel: draw the page with kitty graphics, or in
+    /// sixel again. In WezTerm it asks first, in a dialog, what may go wrong.
+    fn toggle_kitty(&mut self) {
+        if self.sixel.is_some() && self.wezterm {
+            self.close_menu();
+            self.close_help();
+            self.dialog = Some(Dialog::kitty(
+                "WezTerm",
+                "menus show through the page, and pages draw whole each frame, which slowly takes more memory",
+            ));
+            return;
+        }
+        self.switch_graphics();
+    }
+
+    /// Draw the page with kitty graphics, or in sixel again.
+    fn switch_graphics(&mut self) {
+        self.sixel = match self.sixel.take() {
+            Some(_) => None,
+            None => Some(SixelPage::default()),
+        };
+        self.note(if self.sixel.is_some() { "Pages in sixel" } else { "Pages in kitty graphics" });
+        // The logo and the pointer are kitty images, drawn again as needed;
+        // the page starts again from a clean screen either way.
+        self.splash = None;
+        self.cursor = None;
+        self.clear();
+        self.draw(true);
+    }
+
+    /// about:ascii-type: in characters, set the page's type to the
+    /// terminal's, a letter a cell, or back to its own.
+    fn toggle_terminal_type(&mut self) {
+        self.terminal_type = !self.terminal_type;
+        if !self.terminal_type {
+            self.chrome.evaluate_everywhere(crate::term::ascii::PLAIN_TYPE);
+        }
+        self.note(match (self.ascii.is_some(), self.terminal_type) {
+            (true, true) => "Page type: the terminal's",
+            (true, false) => "Page type: the page's own",
+            (false, true) => "In ASCII mode, the page's type will be the terminal's",
+            (false, false) => "In ASCII mode, the page's type will be its own",
+        });
+        self.text_wanted = true;
+    }
+
     /// In characters, read the page's text again once frames have come
-    /// since it was last read, at most every TEXT_GAP: the script is work
-    /// for the page, and meanwhile the letters follow the scroll each
-    /// frame comes with. A request with no answer (a page gone) is given
-    /// up after TEXT_WAIT.
+    /// since it was last read, or for a moment after the page was acted on
+    /// (not the mouse passing over it), at most
+    /// every TEXT_GAP: the script is work for the page, and meanwhile the
+    /// letters follow the scroll each frame comes with. Input counts as
+    /// well as frames because a scroll over plain text changes no pixels
+    /// (its letters are hidden), so Chrome sends no frame for it. A
+    /// request with no answer (a page gone) is given up after TEXT_WAIT.
     fn read_text(&mut self) {
         let waiting = self.text_request.is_some() && self.text_asked.elapsed() < TEXT_WAIT;
-        if self.ascii.is_none() || !self.text_wanted || waiting || self.text_asked.elapsed() < TEXT_GAP {
+        let wanted = self.text_wanted || self.last_action.elapsed() < TEXT_AFTER_INPUT;
+        if self.ascii.is_none() || !wanted || waiting || self.text_asked.elapsed() < TEXT_GAP {
             return;
         }
         self.text_wanted = false;
         self.text_asked = Instant::now();
+        // Set first, so the text is read as laid out in it.
+        if self.terminal_type {
+            let (cell_w, cell_h) = self.cell();
+            let scale = self.page_scale();
+            // A viewport set with kb ctl viewport is shrunk to fit its
+            // cells, each of which then holds more of the page.
+            let cell = match self.fixed {
+                Some(_) if self.shown.0 > 0 && self.shown.1 > 0 => {
+                    (self.viewport.0 as f64 / self.shown.0 as f64, self.viewport.1 as f64 / self.shown.1 as f64)
+                }
+                _ => (cell_w as f64 / scale, cell_h as f64 / scale),
+            };
+            self.chrome.evaluate(&crate::term::ascii::terminal_type(cell));
+        }
         self.text_request = Some(self.chrome.evaluate_value(crate::term::ascii::READ_TEXT));
+    }
+
+    /// In characters, draw the tip for what the mouse is over beside it,
+    /// and give back the cells an old one covered. Drawn with every frame,
+    /// as the page's cells under it may change.
+    ///
+    /// In two steps: the old tip's cells are given back before the boxes
+    /// are drawn (a box closing gives back its own), and the new tip drawn
+    /// after them, so that a box closing doesn't draw the page over it.
+    fn render_tip(&mut self, out: &mut Vec<u8>, layout: Option<(ui::Rect, Vec<String>)>) {
+        if let Some((rect, lines)) = layout.filter(|(_, lines)| !lines.is_empty()) {
+            ui::render_tip(out, rect, &lines);
+            self.tip_rect = Some(rect);
+        }
+    }
+
+    /// Where the tip goes now, if one is to be shown.
+    fn tip_layout(&self) -> Option<(ui::Rect, Vec<String>)> {
+        let (col, row) = self.hover_cell;
+        let shown = self.ascii.is_some() && !self.help && self.menu.is_none() && self.modal_rects.is_empty();
+        let tip = self.tip.as_deref().filter(|_| shown);
+        tip.map(|text| ui::tip_box(text, col, row, self.window.cols, self.window.rows))
+    }
+
+    /// Give back the cells an old tip covered, unless it is drawn there again.
+    fn uncover_tip(&mut self, out: &mut Vec<u8>, layout: Option<&(ui::Rect, Vec<String>)>) {
+        if let Some(old) = self.tip_rect.take() {
+            if layout.map(|(rect, _)| *rect) != Some(old) {
+                self.uncover(out, old);
+            }
+        }
     }
 
     /// Draw the help box, if it is open, over whatever is below the bar.
@@ -1454,6 +1717,7 @@ impl App {
     /// The page shown is at `url` now.
     fn went_to(&mut self, url: String) {
         log(format_args!("url {url}"));
+        self.clear_tip();
         self.committed |= url != "about:blank";
         self.history.record(&url);
         self.url = if url == "about:blank" { String::new() } else { url };
@@ -1488,8 +1752,8 @@ impl App {
             self.uncover(&mut out, rect);
             term::write(&out);
         }
-        if term::graphics() == term::Graphics::Sixel {
-            self.draw(true);
+        if self.sixel_wiped() {
+            self.undrawn.frame = true;
         }
     }
 
@@ -1561,59 +1825,49 @@ impl App {
             let (cols, rows) = self.shown;
             let scaled = self.fixed.is_some();
             let route = match (self.by_file, self.png_only) {
-                _ if sixel => Route::Sixel,
+                // In WezTerm, kitty graphics only as whole frames: kb's
+                // layers lay images over the page, which hangs it.
+                _ if self.wezterm => Route::Png,
                 (_, true) => Route::Png,
                 (true, false) => Route::Files,
                 (false, false) => Route::Layers,
             };
             let start = std::time::Instant::now();
-            let drawn = if let Some(ascii) = &mut self.ascii {
-                ascii.draw(&mut out, png, cols, rows, 2, self.frame_scroll)
-            } else if sixel {
-                let result = crate::base64::decode(png)
-                    .and_then(|bytes| graphics::decode_png(&bytes, Vec::new()))
-                    .ok_or_else(|| "couldn't decode Chrome's frame".to_owned())
-                    .and_then(|pixels| term::sixel::scale(&pixels, cols as u32 * cell.0, rows as u32 * cell.1))
-                    .and_then(|mut pixels| {
-                        if let Some(cursor) = &self.cursor {
-                            let opacity = self.agent_last.map_or(0.0, |at| {
-                                let elapsed = at.elapsed();
-                                if elapsed < DRIVEN {
-                                    1.0
-                                } else {
-                                    1.0 - (elapsed - DRIVEN).as_secs_f64() / cursor::FADE.as_secs_f64()
-                                }
-                            });
-                            if opacity > 0.0
-                                && !self.help
-                                && self.menu.is_none()
-                                && self.dialog.is_none()
-                                && self.picker.is_none()
-                                && !self.inspecting
-                            {
-                                let (x, y) = cursor.position(Instant::now(), (0.0, 0.0));
-                                let arrow = cursor::arrow((cell.1 as f64 * 1.6).round().max(8.0) as u32);
-                                term::sixel::overlay(
-                                    &mut pixels,
-                                    &arrow,
-                                    x.max(0.0) as u32,
-                                    (y - cell.1 as f64).max(0.0) as u32,
-                                    opacity,
-                                );
-                            }
-                        }
-                        term::sixel::draw(&mut out, &pixels, cell.1)
-                    });
-                match result {
-                    Ok(()) => "the whole frame, as Sixel".to_owned(),
-                    Err(error) => {
-                        self.notice = Some((format!("Couldn't draw the page: {error}"), Instant::now()));
-                        log(format_args!("Sixel error: {error}"));
-                        format!("Sixel failed: {error}")
+            // In sixel the agent's pointer is painted into the frame.
+            let opacity = self.pointer_opacity();
+            let pointer_shows = opacity > 0.0 && !self.pointer_covered();
+            let pointer = match &mut self.cursor {
+                Some(cursor) if pointer_shows && self.sixel.is_some() => Some(cursor.paint(cell, opacity)),
+                Some(cursor) => {
+                    if self.sixel.is_some() {
+                        cursor.unpaint();
                     }
+                    None
                 }
-            } else {
-                self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2)
+                None => None,
+            };
+            let drawn = match (&mut self.ascii, &mut self.sixel) {
+                (Some(ascii), _) => ascii.draw(&mut out, png, cols, rows, 2, self.frame_scroll),
+                (None, Some(sixel)) => {
+                    // Under tmux the page is drawn around the boxes, which
+                    // would delete it when drawn again over it.
+                    let holes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+                        .into_iter()
+                        .flatten()
+                        .chain(self.modal_rects.iter().copied())
+                        .collect();
+                    // The image is drawn over every box; they are drawn
+                    // again on it below, with nothing to give back.
+                    self.help_rect = None;
+                    self.menu_rect = None;
+                    self.tip_rect = None;
+                    self.modal_rects.clear();
+                    self.uncovered.borrow_mut().clear();
+                    let drawn = sixel.draw(&mut out, png, self.frames, cols, rows, cell, 2, pointer, &holes);
+                    self.sixel_holes = holes;
+                    drawn
+                }
+                (None, None) => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
             };
             crate::trace::event("draw", format_args!("{:.1}ms\t{drawn}", start.elapsed().as_secs_f64() * 1000.0));
             log(format_args!("drew {drawn}"));
@@ -1627,14 +1881,56 @@ impl App {
             }
             None => ui::render_bar(&mut out, &mut self.bar, cols, self.loading, None, badge, self.chrome.windows()),
         }
+        let tip = self.tip_layout();
+        self.uncover_tip(&mut out, tip.as_ref());
         self.render_help(&mut out);
         self.render_menu(&mut out);
         self.render_modal(&mut out);
+        self.render_tip(&mut out, tip);
         out.extend_from_slice(b"\x1b[?2026l");
         term::write(&out);
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
         }
+        // A box that closed took the sixel pixels under it with it; and
+        // under tmux, a box that opened or moved over the page deleted it.
+        // The frame is drawn again as the main loop draws Chrome's, once the
+        // terminal has taken what was written.
+        if self.sixel_wiped() || self.sixel_holes_moved() {
+            self.undrawn.frame = true;
+        }
+    }
+
+    /// Under tmux, whether the boxes over the page aren't the ones the last
+    /// sixel frame was drawn around.
+    fn sixel_holes_moved(&self) -> bool {
+        if self.sixel.is_none() || self.ascii.is_some() || std::env::var_os("TMUX").is_none() {
+            return false;
+        }
+        let mut boxes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+            .into_iter()
+            .flatten()
+            .chain(self.modal_rects.iter().copied())
+            .collect();
+        let mut holes = self.sixel_holes.clone();
+        let key = |r: &ui::Rect| (r.row, r.col, r.width, r.height);
+        boxes.sort_by_key(key);
+        holes.sort_by_key(key);
+        boxes != holes && self.frame.is_some() && (self.splash.is_none() || self.committed)
+    }
+
+    /// In sixel, whether cells were blanked that no box covers now, so the
+    /// frame must be drawn again to put the page back there; and whether it
+    /// can be (not under the logo). Forgets the blanked cells either way.
+    fn sixel_wiped(&self) -> bool {
+        let uncovered = std::mem::take(&mut *self.uncovered.borrow_mut());
+        let boxes: Vec<ui::Rect> = [self.help_rect, self.menu_rect, self.tip_rect]
+            .into_iter()
+            .flatten()
+            .chain(self.modal_rects.iter().copied())
+            .collect();
+        let wiped = uncovered.iter().any(|rect| !boxes.iter().any(|over| covers(*over, *rect)));
+        wiped && self.frame.is_some() && (self.splash.is_none() || self.committed)
     }
 
     /// Draw what the page asks over it: the file chooser, then a dialog on
@@ -1706,7 +2002,7 @@ impl App {
         let mut changed = false;
         match self.devtools.dialog().cloned() {
             // kb's own question is answered first; the page's waits for it.
-            Some(_) if self.dialog.as_ref().is_some_and(|dialog| dialog.id == dialog::QUIT) => {}
+            Some(_) if self.dialog.as_ref().is_some_and(|dialog| dialog::is_kbs(dialog.id)) => {}
             Some(question) if self.dialog.as_ref().map(|dialog| dialog.id) != Some(question.id) => {
                 if let Asking::Dialog { kind, message, default } = &question.asking {
                     self.dialog =
@@ -1717,7 +2013,7 @@ impl App {
             }
             Some(_) => {}
             // kb's own question isn't the page's to take away.
-            None if self.dialog.as_ref().is_some_and(|dialog| dialog.id == dialog::QUIT) => {}
+            None if self.dialog.as_ref().is_some_and(|dialog| dialog::is_kbs(dialog.id)) => {}
             None => changed |= self.dialog.take().is_some(),
         }
         match self.devtools.chooser().cloned() {
@@ -1764,6 +2060,12 @@ impl App {
         let Some(dialog) = self.dialog.take() else { return };
         if dialog.id == dialog::QUIT {
             self.quit_clicked = ok;
+            return;
+        }
+        if dialog.id == dialog::KITTY {
+            if ok {
+                self.switch_graphics();
+            }
             return;
         }
         self.devtools.answer_dialog(dialog.id, ok, typed, &mut self.chrome);
@@ -1912,6 +2214,10 @@ impl App {
                     self.bar.blur(&self.url);
                     self.toggle_ascii();
                 }
+                Edit::Submit if self.bar.text().trim() == "about:ascii-type" => {
+                    self.bar.blur(&self.url);
+                    self.toggle_terminal_type();
+                }
                 Edit::Submit => match ui::normalize_url(&self.bar.text()) {
                     Some(url) => self.navigate(&url),
                     None => self.bar.blur(&self.url),
@@ -2021,18 +2327,15 @@ impl App {
     }
 
     fn open_menu(&mut self) {
-        self.open_menu_with(false);
-    }
-
-    /// Open the ⋮ menu, with its hidden items (ASCII mode) if `all`. A
-    /// terminal that can't draw images has no other mode to offer.
-    fn open_menu_with(&mut self, all: bool) {
         self.close_help();
         let offer = menu::Offer {
             windows: self.chrome.windows().1,
             devtools: self.chrome.has_devtools(),
-            hidden: all && self.graphics,
-            leave_ascii: self.ascii.is_some() && self.graphics,
+            images: self.graphics,
+            in_ascii: self.ascii.is_some(),
+            // In characters there are no images to draw either way.
+            in_kitty: (self.support.kitty && self.support.sixel && self.ascii.is_none())
+                .then_some(self.sixel.is_none()),
         };
         self.menu = Some(Menu::new(offer));
         if let Some(splash) = &mut self.splash {
@@ -2068,6 +2371,7 @@ impl App {
                 self.network_request = Some(self.chrome.evaluate_value(TIMINGS));
             }
             menu::Item::Ascii => self.toggle_ascii(),
+            menu::Item::Kitty => self.toggle_kitty(),
             // The key quits at once; from the menu, it asks first.
             menu::Item::Quit => self.ask_quit(),
             // A popup may have closed while the menu was open: then there
@@ -2159,29 +2463,16 @@ impl App {
     /// while the address field is orange and fades out after, and steps
     /// aside for anything drawn over the page.
     fn move_cursor(&mut self) {
-        // The pointer is an image; in characters there is none to draw.
-        if self.ascii.is_some() {
+        // In characters there is no pointer to draw. In kitty graphics in
+        // WezTerm, the pointer moving over the page would hang it.
+        if self.ascii.is_some() || (self.wezterm && self.sixel.is_none()) {
             return;
         }
-        let now = Instant::now();
-        let since = self.agent_last.map(|at| now.saturating_duration_since(at));
-        let opacity = match since {
-            Some(since) if since < DRIVEN => 1.0,
-            Some(since) if since < DRIVEN + cursor::FADE => {
-                1.0 - (since - DRIVEN).as_secs_f64() / cursor::FADE.as_secs_f64()
-            }
-            _ => 0.0,
-        };
-        let expired = opacity == 0.0 && self.agent_last.is_some();
+        let opacity = self.pointer_opacity();
         if opacity == 0.0 {
             self.agent_last = None;
         }
-        let covered = self.splash.is_some()
-            || self.help
-            || self.menu.is_some()
-            || self.dialog.is_some()
-            || self.picker.is_some()
-            || self.inspecting;
+        let covered = self.pointer_covered();
         let point = self.devtools.take_agent_point().map(|point| self.to_pane(point));
         // It first appears in the middle of the page, if not where the
         // agent is acting.
@@ -2191,10 +2482,22 @@ impl App {
         if let Some(point) = point {
             cursor.aim(point);
         }
-        if term::graphics() == term::Graphics::Sixel {
-            if expired || (cursor.due() && self.agent_last.is_some()) {
-                cursor.painted();
+        // In sixel it is painted into the frame, so the whole frame is drawn
+        // again to move it: only when it has moved or faded, at most every
+        // SIXEL_POINTER_GAP; and once more without it when it goes.
+        if self.sixel.is_some() {
+            let shows = opacity > 0.0 && !covered;
+            let moved = cursor.paint_due(opacity) && cursor.due_after(SIXEL_POINTER_GAP);
+            let drawable = self.frame.is_some() && (self.splash.is_none() || self.committed);
+            if !drawable {
+                // Nothing to paint it into; the next frame is drawn without it.
+                cursor.unpaint();
+            } else if ((shows && moved) || (!shows && cursor.shown())) && term::reached(self.drawn_mark) {
+                // Like a frame from Chrome, only once the terminal has taken
+                // the last one: over a slow link, moves would otherwise pile
+                // up whole frames in the writer.
                 self.draw(true);
+                self.drawn_mark = term::mark();
             }
             return;
         }
@@ -2214,6 +2517,28 @@ impl App {
             wrapped.extend_from_slice(b"\x1b8");
             term::write(&wrapped);
         }
+    }
+
+    /// How solid the agent's pointer is now: whole while the address field
+    /// is orange, fading for a moment after, then gone.
+    fn pointer_opacity(&self) -> f64 {
+        match self.agent_last.map(|at| at.elapsed()) {
+            Some(since) if since < DRIVEN => 1.0,
+            Some(since) if since < DRIVEN + cursor::FADE => {
+                1.0 - (since - DRIVEN).as_secs_f64() / cursor::FADE.as_secs_f64()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Whether something drawn over the page hides the agent's pointer.
+    fn pointer_covered(&self) -> bool {
+        self.splash.is_some()
+            || self.help
+            || self.menu.is_some()
+            || self.dialog.is_some()
+            || self.picker.is_some()
+            || self.inspecting
     }
 
     /// A point on the page, in CSS pixels in the window, as pixels from the
@@ -2290,9 +2615,15 @@ impl App {
     fn reply(&mut self, id: u64, message: &serde_json::Value) -> bool {
         if self.pointer_request == Some(id) {
             self.pointer_request = None;
-            let shape = message["result"]["result"]["value"].as_str().unwrap_or("default");
+            let value = message["result"]["result"]["value"].as_str().unwrap_or("default");
+            let (shape, tip) = value.split_once('\n').map_or((value, None), |(shape, tip)| (shape, Some(tip)));
             let shape = if POINTERS.contains(&shape) { shape } else { "default" };
             self.set_pointer(shape);
+            // Not an answer asked before the tip was taken away (a scroll,
+            // a click), nor one for the bar the mouse has moved onto.
+            // Nor one for a point the mouse has since left.
+            let fresh = self.tip_cleared < self.pointer_asked && self.hover_cell.1 > 1 && self.pointer_next.is_none();
+            self.tip = tip.filter(|_| self.ascii.is_some() && fresh).map(str::to_owned);
             if let Some((x, y)) = self.pointer_next.take() {
                 self.ask_pointer(x, y);
             }
@@ -2368,7 +2699,19 @@ impl App {
             self.pointer_next = Some((x, y));
             return;
         }
-        self.pointer_request = Some(self.chrome.evaluate_value(&format!("{POINTER}({x}, {y})")));
+        let tips = self.ascii.is_some();
+        self.pointer_asked = Instant::now();
+        self.pointer_request = Some(self.chrome.evaluate_value(&format!("{POINTER}({x}, {y}, {tips})")));
+    }
+
+    /// Take the tip away, and any answer still coming for it.
+    fn clear_tip(&mut self) {
+        self.tip = None;
+        self.tip_cleared = Instant::now();
+        // Drawn away now, not with whatever is drawn next.
+        if self.tip_rect.is_some() {
+            self.undrawn.other = true;
+        }
     }
 
     fn set_pointer(&mut self, shape: &str) {
@@ -2477,6 +2820,12 @@ impl App {
         if matches!(mouse.button, Some(Button::Back | Button::Forward)) {
             return false;
         }
+        self.hover_cell = ((px / cell_w) as u16 + 1, (py / cell_h) as u16 + 1);
+        // The tip is for where the mouse rests: a click, the wheel or the
+        // bar takes it away, and the next move asks again.
+        if mouse.kind != MouseKind::Move || py < cell_h {
+            self.clear_tip();
+        }
         // A drag that began on the page stays with the page.
         if py < cell_h && self.buttons == 0 {
             let col = (px / cell_w) as usize + 1;
@@ -2494,14 +2843,14 @@ impl App {
                 };
                 self.set_pointer(shape);
             }
-            // Ctrl+click on ⋮ shows the hidden items too; a Mac's terminal
-            // may report Ctrl+click as the right button.
+            // A Mac's terminal may report Ctrl+click as the right button:
+            // on ⋮, it opens the menu as a click does.
             if mouse.kind == MouseKind::Press
                 && mouse.button == Some(Button::Right)
                 && self.find.is_none()
                 && self.bar_hit(col) == Hit::Menu
             {
-                self.open_menu_with(true);
+                self.open_menu();
                 return true;
             }
             if mouse.kind != MouseKind::Press || mouse.button != Some(Button::Left) {
@@ -2524,7 +2873,7 @@ impl App {
                 Hit::PreviousWindow => self.switch_window(-1),
                 Hit::NextWindow => self.switch_window(1),
                 Hit::CloseWindow => self.close_window(),
-                Hit::Menu => self.open_menu_with(mouse.ctrl),
+                Hit::Menu => self.open_menu(),
                 Hit::Nothing => {}
             }
             return true;
@@ -2632,6 +2981,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_and_sixel_skip_the_question_and_no_answer_means_kitty() {
+        let both = Support { kitty: true, sixel: true };
+        let never = || -> Option<Support> { panic!("asked") };
+        assert_eq!(choose_support(true, true, never), Support { kitty: true, sixel: false });
+        assert_eq!(choose_support(false, true, never), Support { kitty: false, sixel: true });
+        assert_eq!(choose_support(false, false, || Some(both)), both);
+        assert_eq!(choose_support(false, false, || None), Support { kitty: true, sixel: false });
+    }
+
+    #[test]
+    fn a_box_drawn_again_covers_what_it_blanked_and_a_smaller_one_doesnt() {
+        let rect = |col, row, width, height| ui::Rect { col, row, width, height };
+        let menu = rect(50, 2, 30, 12);
+        assert!(covers(menu, menu));
+        assert!(covers(rect(1, 1, 80, 24), menu));
+        assert!(!covers(rect(50, 2, 30, 10), menu));
+        assert!(!covers(rect(51, 2, 30, 12), menu));
+    }
 
     #[test]
     fn the_network_box_puts_the_slowest_first() {

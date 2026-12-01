@@ -109,11 +109,25 @@ pub struct AgentCursor {
     /// Whether it is on screen.
     shown: bool,
     last_frame: Option<Instant>,
+    /// The pointer as pixels, for frames drawn whole with it painted in:
+    /// the height and opacity in tenths it was made at, and the pixels.
+    picture: Option<((u32, u32), Pixels)>,
+    /// Where it was last painted, and at what opacity in tenths.
+    painted: Option<((i64, i64), u32)>,
 }
 
 impl AgentCursor {
     pub fn new(at: (f64, f64)) -> AgentCursor {
-        AgentCursor { from: at, to: at, moved: Instant::now(), sent: None, shown: false, last_frame: None }
+        AgentCursor {
+            from: at,
+            to: at,
+            moved: Instant::now(),
+            sent: None,
+            shown: false,
+            last_frame: None,
+            picture: None,
+            painted: None,
+        }
     }
 
     /// Drift from where it is now to `to`.
@@ -145,13 +159,59 @@ impl AgentCursor {
 
     /// Whether a frame is due.
     pub fn due(&self) -> bool {
-        let gap = if super::graphics() == super::Graphics::Sixel { Duration::from_millis(150) } else { FRAME_GAP };
+        self.due_after(FRAME_GAP)
+    }
+
+    /// Whether `gap` has passed since the last frame.
+    pub fn due_after(&self, gap: Duration) -> bool {
         self.last_frame.is_none_or(|at| at.elapsed() >= gap)
     }
 
-    pub fn painted(&mut self) {
-        self.last_frame = Some(Instant::now());
+    /// Whether it is on screen.
+    pub fn shown(&self) -> bool {
+        self.shown
     }
+
+    /// Where the pointer is painted at this moment, and at what opacity in
+    /// tenths. Painted into a frame, it doesn't wiggle: each move sends the
+    /// whole frame again, so it moves only on its way to a point, and fades.
+    fn paint_spot(&self, opacity: f64) -> ((i64, i64), u32) {
+        let (x, y) = self.position(Instant::now(), (0.0, 0.0));
+        ((x.max(0.0) as i64, y.max(0.0) as i64), (opacity.clamp(0.0, 1.0) * 10.0).round() as u32)
+    }
+
+    /// Whether painting the pointer now would change the frame: it has
+    /// moved or faded since it was last painted, or isn't painted yet.
+    pub fn paint_due(&self, opacity: f64) -> bool {
+        self.painted != Some(self.paint_spot(opacity))
+    }
+
+    /// The pointer for this moment as pixels to paint into a frame drawn
+    /// whole (sixel), in a pane of `cell`-pixel cells at `opacity`, and
+    /// where its top left goes, in pixels from the pane's top left. The
+    /// pointer's tip is at that corner, as when it is placed as an image.
+    pub fn paint(&mut self, cell: (u32, u32), opacity: f64) -> (&Pixels, (i64, i64)) {
+        let height = (cell.1.max(1) as f64 * SIZE).round().max(8.0) as u32;
+        let (at, tenths) = self.paint_spot(opacity);
+        if self.picture.as_ref().is_none_or(|(made, _)| *made != (height, tenths)) {
+            let mut pixels = arrow(height);
+            for alpha in pixels.data.iter_mut().skip(3).step_by(4) {
+                *alpha = (*alpha as u32 * tenths / 10) as u8;
+            }
+            self.picture = Some(((height, tenths), pixels));
+        }
+        self.shown = true;
+        self.painted = Some((at, tenths));
+        self.last_frame = Some(Instant::now());
+        (&self.picture.as_ref().expect("made above").1, at)
+    }
+
+    /// For frames drawn whole: the next one is drawn without it.
+    pub fn unpaint(&mut self) {
+        self.shown = false;
+        self.painted = None;
+    }
+
     /// Append the escapes that place the cursor for this moment, in a pane
     /// of `cell`-pixel cells, at `opacity` (1 for solid), sending its image
     /// first if the terminal hasn't got it so.
@@ -227,6 +287,34 @@ mod tests {
         assert!((quarter.0 - 108.0).abs() < 0.01, "{quarter:?}");
         let round = cursor.position(start + DRIFT + Duration::from_secs_f64(WIGGLE_PERIOD * 2.0), wiggle);
         assert!((round.0 - 100.0).abs() < 0.01 && (round.1 - 50.0).abs() < 0.01, "{round:?}");
+    }
+
+    #[test]
+    fn painted_it_is_the_arrow_at_its_tip_and_fainter_as_it_fades() {
+        let mut cursor = AgentCursor::new((35.0, 70.0));
+        assert!(!cursor.shown());
+        let (pixels, at) = cursor.paint((16, 32), 1.0);
+        assert_eq!(at, (35, 70));
+        let solid = pixels.data.iter().skip(3).step_by(4).copied().max();
+        assert_eq!(solid, Some(255));
+        assert!(cursor.shown() && !cursor.due_after(Duration::from_secs(1)));
+        let (faint, _) = cursor.paint((16, 32), 0.5);
+        assert_eq!(faint.data.iter().skip(3).step_by(4).copied().max(), Some(127));
+        cursor.unpaint();
+        assert!(!cursor.shown());
+    }
+
+    #[test]
+    fn painted_it_is_drawn_again_only_when_it_moves_or_fades() {
+        let mut cursor = AgentCursor::new((35.0, 70.0));
+        assert!(cursor.paint_due(1.0));
+        cursor.paint((16, 32), 1.0);
+        // Still, and still solid: nothing to draw, wiggle or not.
+        assert!(!cursor.paint_due(1.0));
+        assert!(cursor.paint_due(0.5));
+        cursor.aim((200.0, 70.0));
+        cursor.moved -= DRIFT / 2;
+        assert!(cursor.paint_due(1.0));
     }
 
     #[test]
