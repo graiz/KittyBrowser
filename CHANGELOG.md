@@ -6,6 +6,15 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- kb runs natively on Windows (#34, by Ranch Hand Robotics): in Windows
+  Terminal, which draws pages in sixel, with Edge, Chrome, Chromium or
+  Brave. Its data is in `%LOCALAPPDATA%\KittyBrowser` behind an owner-only
+  ACL, and `kb ctl`, `kb list` and `kb mcp` reach it through a named pipe
+  only the user can open. Releases have a zip for Windows on Intel and ARM,
+  and `cargo install kittybrowser` builds it.
+- `kb ctl screenshot --out -` writes the PNG to the output, on every OS.
+- A smoke test (`KB_SMOKE=1 cargo test --test smoke`) drives a headless kb
+  with a real browser; CI runs it on macOS, Linux and Windows.
 - kb's browser no longer loads extensions. Edge signs kb's profile in to
   the user's account by itself and syncs their extensions into it, and
   those opened pages of their own (Raycast's, Superhuman's), which kb showed

@@ -150,46 +150,6 @@ page, which avoids tracking command replies after startup.
 
 ## Terminal (`src/term/`)
 
-### Windows
-
-The Win32 backend saves/restores console modes, enables VT input/output,
-and reads console input records without line buffering. The shared parser
-still decodes VT keys, mouse reports, paste and terminal replies. An input
-gate makes editor handoff wait for the current read before lending the pane.
-Visible cell dimensions come from the console screen buffer; pixel cell
-dimensions come from `CSI 16 t`.
-
-Graphics are selected by replies, not the operating system: Kitty when its
-query succeeds, otherwise Sixel when DA1 advertises parameter 4. Sixel
-uses whole, scaled RGB frames with a 256-color palette, grayscale entries
-for text, and run-length encoding. Display mode 80 clamps rather than
-scrolls, but starts at the screen origin, so frames include padding above
-the page and the bar is painted last. Text overlays are redrawn over each
-frame, and closing them restores the underlying page. The agent cursor is
-composited into the terminal frame only, never Chrome's page or screenshots.
-Kitty's tiles, image IDs and moved layers are not sent to Sixel terminals.
-Sixel creates no temporary image files. Kitty file transfers on Windows
-clean their private folders on exit; unlike Unix, they do not sweep other
-processes' old folders after a crash.
-
-On Windows Chrome inherits only its two pipe handles through a process
-attribute handle list and adopts them with `--remote-debugging-io-pipes`.
-JSON framing remains NUL-terminated. A kill-on-close Job Object owns the
-browser's child processes, including cleanup after failed startup.
-Headless kb runs without a console and owns its own browser Job Object,
-so it survives the launcher. Its launch also uses an explicit stdio handle
-list: inheriting the calling PowerShell pipeline would otherwise make
-capturing the startup message wait until the background kb quits.
-
-Private folders use protected, current-user DACLs, not Unix modes, and
-reject reparse points. State is under the Local AppData Known Folder.
-Control discovery files contain random, per-run named-pipe endpoints;
-pipes reject remote clients and have current-user ACLs. Clients verify the
-server's user SID, and cleanup checks the discovery file's identity so an
-old run cannot remove its replacement. A file lock serializes claims.
-`WT_SESSION` is not treated as a pane ID; explicit instance targeting works
-without assuming Windows Terminal identifies neighboring panes.
-
 ### Graphics (`graphics.rs`)
 
 Each draw is wrapped in a synchronized update. A frame whose size doesn't
@@ -791,6 +751,44 @@ All of this was shaped by rounds of agents using kb with only `kb ctl --help`
 and the skill to go on: three building pages, three browsing real sites, and
 three judging the skill for development, research and QA. Still open: the
 cause of the clicks that don't arrive.
+
+## Windows
+
+The same kb, with the operating system behind `cfg` gates; what is drawn,
+and how, is the same as on Unix.
+
+- **Console** (`term/windows.rs`). Raw mode is console modes: VT input and
+  output on, line input, echo and quick edit off, saved and restored on
+  leaving. The modes are shared with the shell and anything else attached,
+  so each read puts them back if something changed them. Keys come as VT
+  sequences, one console record per character and at most 64 to a read, so
+  a sequence can be cut just after its Esc; when a read ends in a lone Esc,
+  the reader waits 10 ms for the rest before handing it to the parser,
+  which then reads a lone Esc as the key as it does on Unix. Mouse records
+  are turned into mouse events in cells (`Mouse::cell_coordinates`), as the
+  console reports them, whatever the pixel mode. Keys in Windows Terminal's
+  win32-input-mode (`CSI ... _`) are decoded too. The pane's size in cells
+  is the console window's; its cell size in pixels comes from `CSI 16 t`.
+- **Graphics.** As on Unix, `term::graphics` asks the kitty question and
+  DA1, through the console, and `Support::best` chooses. Windows Terminal
+  answers with sixel and no kitty graphics, so pages are drawn by
+  `sixel.rs`; there is no Windows drawing path of its own. The clipboard is
+  OSC 52, as everywhere.
+- **Chrome** (`engine/windows.rs`). Chrome inherits only its two pipe
+  handles, through a process attribute handle list, and is told them with
+  `--remote-debugging-io-pipes`. A job object that kills on close holds the
+  browser and its children, so they go with kb, a crash included. A
+  headless kb starts without a console, its output a pipe with only the
+  handles it needs, so that whoever started it isn't kept waiting.
+- **Files and control** (`files_windows.rs`, `control_windows.rs`). Private
+  folders and files have a protected DACL for the user alone, in place of
+  Unix modes, and folders that are reparse points are refused. The data
+  folder is `%LOCALAPPDATA%\KittyBrowser`. A kb's control socket is a named
+  pipe with a name new each run, which refuses remote clients and has the
+  same DACL; the file in the data folder that a Unix socket would be names
+  it. A client checks that the pipe's server runs as the same user, and a
+  kb removes the file only if it is still its own. A file lock keeps two
+  kbs starting together from taking the same instance.
 
 ## Open questions
 

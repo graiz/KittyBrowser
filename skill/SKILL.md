@@ -188,10 +188,8 @@ Also:
   Local pages (files, localhost, private addresses, `.local`, `.test`,
   `.vibe`) are never cached, so an edit always shows. Relative paths for
   `open` and `screenshot --out` start from your working directory.
-  On Windows 11, kb runs natively with Edge/Chrome in an updated Windows
-  Terminal (Sixel graphics). Use Windows paths and `kb ctl -i ID` to target
-  an instance; no WSL is required. A screenshot can be saved with
-  `--out FILE`, or emitted as PNG bytes with `--out -`.
+  On Windows, kb runs natively; local files are Windows paths, and
+  `screenshot --out -` writes the PNG itself to the output.
 
 ## QA and test scripts
 

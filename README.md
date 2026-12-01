@@ -35,8 +35,10 @@ kb skill install                # teach Claude Code (or any agent with skills) t
 
 **Status:** early but usable, version 0.3. Used daily on macOS in Rex and
 Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
-work in kitty, and it builds on Linux, but those haven't been tested yet. Reports are welcome, and if kb is useful to
-you, a star helps other people find it.
+work in kitty, and it builds on Linux, but those haven't been tested yet. On
+Windows it runs natively in Windows Terminal, which is new ([Windows](#windows)).
+Reports are welcome, and if kb is useful to you, a star helps other people
+find it.
 
 ## Quick start
 
@@ -90,8 +92,9 @@ back, choose Exit ASCII mode in the same place, or type `about:ascii` again.
 
 ## Install
 
-Release builds include macOS and Linux archives and Windows ZIPs, on ARM
-and Intel. Install it whichever way suits you:
+Each release has a prebuilt kb for macOS and Linux, on Apple Silicon, ARM
+and Intel, and from the next release on, for Windows too (see
+[Windows](#windows)). Install it whichever way suits you:
 
 ```sh
 brew install graiz/tap/kittybrowser     # Homebrew, on macOS or Linux
@@ -147,14 +150,16 @@ cargo install --path .
 
 ### Windows
 
-Windows 11 is supported natively, without WSL. Use an updated Windows
-Terminal with Sixel support (introduced in Terminal Preview 1.22), and
-native Edge, Chrome, Chromium or Brave. Terminal 1.25 also supports the
-Kitty **keyboard** protocol; that is separate from the graphics protocol.
+kb runs natively on Windows 11, without WSL: in
+[Windows Terminal](https://aka.ms/terminal) (1.22 or later, which draws
+sixel), with Edge, Chrome, Chromium or Brave. Support is new: CI builds and
+tests it, and drives a headless kb with a real browser, but it hasn't had
+the daily use the Mac has. Reports are welcome.
 
-From this checkout, with Rust's MSVC toolchain and the Visual Studio C++
-build tools installed (the changes in this checkout are not necessarily
-in an existing published release):
+From the next release on, download the zip for your machine
+(`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` for ARM), and put
+the `kb.exe` in it on your PATH. Or build it from a clone, with Rust's MSVC toolchain and the Visual
+Studio C++ build tools (`cargo install kittybrowser` once it is released):
 
 ```powershell
 cargo install --path .
@@ -162,35 +167,18 @@ kb doctor
 kb https://example.com
 ```
 
-Windows release ZIPs contain `kb.exe`; choose `x86_64-pc-windows-msvc` for
-Intel/AMD or `aarch64-pc-windows-msvc` for ARM64, extract it and put it on
-your PATH. The shell install script and Homebrew are not Windows installers.
-Set `$env:KB_CHROME` to an executable path if automatic browser discovery
-doesn't find yours.
+The install script and Homebrew are for macOS and Linux. Set `KB_CHROME` to
+the browser's path if kb doesn't find it.
 
-State and profiles live in `%LOCALAPPDATA%\KittyBrowser`, protected by a
-current-user ACL. `kb ctl`, `kb list`, headless mode and MCP use local-only
-named pipes; no control TCP port is opened. Screenshots without `--out` go
-in the private `screenshots` folder there. `kb ctl screenshot --out -`
-writes PNG bytes to stdout; use byte-preserving redirection or `--out FILE`.
-
-Sixel redraws the whole page and quantizes colors, so scrolling and animated
-pages can be slower than Kitty's incremental graphics. Pixel mouse reporting
-is used when available, with cell coordinates otherwise. Windows Terminal
-may reserve shortcuts such as Ctrl+Tab and Ctrl+Shift+C; change its bindings
-or kb's keys in `%LOCALAPPDATA%\KittyBrowser\keys`. View Source defaults to
-Notepad; `VISUAL` or `EDITOR` can name another program with arguments.
-
-For a native browser smoke test after `cargo build`:
-
-```powershell
-.\tests\windows-smoke.ps1
-```
-
-App Control policies can still block unsigned Cargo build scripts or
-`kb.exe`, even on a trusted Dev Drive. Resolve this through your approved
-development policy; Dev Drive's Defender performance mode is not an
-App Control exemption.
+kb keeps its profiles and settings in `%LOCALAPPDATA%\KittyBrowser`, which
+only you can open (an owner-only ACL), and `kb ctl`, `kb list` and `kb mcp`
+reach a kb through a named pipe that only you can open and nothing on the
+network can. Screenshots without `--out` go in a `screenshots` folder there;
+`--out -` writes the PNG to the output. Copying goes through the terminal
+(OSC 52), as elsewhere. View source opens Notepad unless `VISUAL` or
+`EDITOR` names another editor. Windows Terminal keeps some keys for itself
+(Ctrl+Tab, Ctrl+Shift+C); change its bindings, or kb's in
+`%LOCALAPPDATA%\KittyBrowser\keys`.
 
 ### Updating
 
