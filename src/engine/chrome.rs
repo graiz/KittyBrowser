@@ -1038,7 +1038,6 @@ impl Chrome {
     }
 
     /// The frame, cut to the viewport if it holds more (see `Window::crop`).
-    /// Only PNG frames are cut; kb draws JPEG ones only in kb bench.
     fn crop_frame(&self, data: String, metadata: &Value) -> Option<String> {
         let (Some(window), Some((width, height)), Some(css_width), Some(css_height)) = (
             &self.tabs[self.shown].window,
@@ -1138,11 +1137,6 @@ impl Chrome {
 
     pub fn start_screencast(&mut self) {
         self.screencast_with(json!({"format": "png", "everyNthFrame": 1}));
-    }
-
-    /// Start (or restart) the screencast as JPEG at `quality`, 0 to 100.
-    pub fn start_screencast_jpeg(&mut self, quality: u32) {
-        self.screencast_with(json!({"format": "jpeg", "quality": quality, "everyNthFrame": 1}));
     }
 
     fn screencast_with(&mut self, params: Value) {

@@ -62,9 +62,9 @@ tools/scroll/          replay a recorded scroll into kb and score it
 
 - **Match the code around you.** Comments explain why, not what, in full
   sentences; names are plain words. Keep the comment density you find.
-- **Few dependencies.** kb depends on `libc`, `serde_json`, `png` and
-  `zune-jpeg` to decode frames, and `miniz_oxide` (already under `png`) to
-  compress what it sends through the terminal. Adding a crate needs
+- **Few dependencies.** kb depends on `libc`, `serde_json`, and `png` to
+  decode frames, and `miniz_oxide` (already under `png`) to compress what
+  it sends through the terminal. Adding a crate needs
   a reason the standard library can't meet, stated in the pull request.
 - **No async runtime.** Threads and channels; the app thread never blocks on
   Chrome. See "Agent tools" in docs/ARCHITECTURE.md for how commands wait.

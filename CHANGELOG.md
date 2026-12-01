@@ -6,6 +6,9 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- `kb bench` no longer has its two JPEG modes (`jpeg 100` and `jpeg 90`,
+  pixels by file). kb only ever asks Chrome for PNG frames, so it no longer
+  decodes JPEG, and depends on one fewer crate (`zune-jpeg`).
 - kb's browser no longer loads extensions. Edge signs kb's profile in to
   the user's account by itself and syncs their extensions into it, and
   those opened pages of their own (Raycast's, Superhuman's), which kb showed

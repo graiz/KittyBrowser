@@ -120,7 +120,7 @@ impl SixelPage {
     ) -> String {
         if self.decoded.as_ref().is_none_or(|(seen, _)| *seen != frame) {
             self.decoded = crate::base64::decode(png)
-                .and_then(|bytes| graphics::decode_png(&bytes, Vec::new()).or_else(|| graphics::decode_jpeg(&bytes)))
+                .and_then(|bytes| graphics::decode_png(&bytes, Vec::new()))
                 .map(|pixels| (frame, pixels));
         }
         let Some((_, pixels)) = &self.decoded else {

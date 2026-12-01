@@ -1062,8 +1062,7 @@ impl AsciiPage {
     /// page was scrolled in the frame, in CSS pixels. Returns what was sent,
     /// to log.
     pub fn draw(&mut self, out: &mut Vec<u8>, png: &str, cols: u16, rows: u16, top: u16, scroll: (f64, f64)) -> String {
-        let pixels = crate::base64::decode(png)
-            .and_then(|bytes| graphics::decode_png(&bytes, Vec::new()).or_else(|| graphics::decode_jpeg(&bytes)));
+        let pixels = crate::base64::decode(png).and_then(|bytes| graphics::decode_png(&bytes, Vec::new()));
         match pixels {
             Some(pixels) => self.draw_pixels(out, pixels, cols, rows, top, scroll),
             None => "nothing: the frame didn't decode".to_owned(),
