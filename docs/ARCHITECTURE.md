@@ -196,6 +196,7 @@ Wikipedia article, median milliseconds per step:
 | JPEG 90, pixels by file | 46 | 10 | 7 | 64 |
 
 So the file path is used, and JPEG isn't: it saves little and smears text.
+kb bench no longer has the JPEG modes, and kb no longer decodes JPEG.
 
 **Only what moved or changed** (`term::layers`). Resending the whole frame
 for each scroll step or keystroke costs the terminal a 2736x1666 image each
@@ -312,7 +313,8 @@ default. Things to try next:
 
 1. Find a way to cut Chrome's latency without the unlimited frame rate.
 2. Stop Chrome drawing at all when the pane is hidden.
-3. Photographs: a 3 MB PNG takes 60 ms to decode, where JPEG takes 25.
+3. Photographs: a 3 MB PNG takes 60 ms to decode, where JPEG took 25
+   (it would need a JPEG decoder back).
 
 ### Characters (`ascii.rs`)
 

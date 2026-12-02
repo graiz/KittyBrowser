@@ -91,18 +91,6 @@ pub fn decode_png(bytes: &[u8], mut data: Vec<u8>) -> Option<Pixels> {
     Some(Pixels { width: info.width, height: info.height, alpha, data })
 }
 
-pub fn decode_jpeg(bytes: &[u8]) -> Option<Pixels> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
-    let data = decoder.decode().ok()?;
-    let (width, height) = decoder.dimensions()?;
-    (data.len() == width * height * 3).then_some(Pixels {
-        width: width as u32,
-        height: height as u32,
-        alpha: false,
-        data,
-    })
-}
-
 /// Where frames wait for the terminal to read them. The protocol wants them
 /// under the temporary directory, with `tty-graphics-protocol` in the path,
 /// before it will read, then delete, a file. That directory is shared on
@@ -332,15 +320,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_png_and_jpeg() {
+    fn decodes_png() {
         let png = decode_png(include_bytes!("../../assets/logo.png"), Vec::new()).expect("the logo decodes");
         assert_eq!((png.width, png.height), (570, 435));
         assert_eq!(png.data.len(), 570 * 435 * if png.alpha { 4 } else { 3 });
-        if let Ok(path) = std::env::var("KB_TEST_JPEG") {
-            let jpeg = decode_jpeg(&std::fs::read(path).unwrap()).expect("the jpeg decodes");
-            assert_eq!(jpeg.data.len() as u32, jpeg.width * jpeg.height * 3);
-            println!("jpeg {}x{}", jpeg.width, jpeg.height);
-        }
     }
 
     #[test]
