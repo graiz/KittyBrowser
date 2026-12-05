@@ -1003,6 +1003,7 @@ impl Text {
 }
 
 pub struct AsciiPage {
+    style: Style,
     glyphs: Vec<Glyph>,
     /// Colours as `38;2;r;g;b`, or the nearest of the 256 (`38;5;n`).
     truecolor: bool,
@@ -1033,6 +1034,7 @@ impl AsciiPage {
             }
         };
         AsciiPage {
+            style,
             glyphs,
             truecolor: std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit")),
             text: None,
@@ -1044,6 +1046,11 @@ impl AsciiPage {
             last: None,
             sums: Vec::new(),
         }
+    }
+
+    /// How what isn't text is drawn.
+    pub fn style(&self) -> Style {
+        self.style
     }
 
     /// The screen was wiped: the next draw sends every cell.
