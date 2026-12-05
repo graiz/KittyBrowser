@@ -320,7 +320,8 @@ default. Things to try next:
 
 In a terminal that can't draw images, with `KB_ASCII` set, or after ASCII
 mode is chosen in the ⋮ menu (after Select element; once on, the same item
-offers Exit ASCII mode) or `about:ascii` is typed in the address field,
+offers Exit ASCII mode), `about:ascii` is typed in the address field, or
+an agent runs `kb ctl ascii`,
 each frame is drawn in
 characters instead. This is a branch in `App::draw` beside `PageImage`,
 which it shares nothing with but the decoder.

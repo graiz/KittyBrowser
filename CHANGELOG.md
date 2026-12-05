@@ -6,6 +6,9 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- `kb ctl ascii` (and the MCP tool `ascii`) lets an agent draw the page in
+  characters or in pixels again: `on`, `off`, `blocks` or `letters`, or no
+  mode to ask how it is drawn. A headless kb, which has no pane, says so.
 - `kb bench` no longer has its two JPEG modes (`jpeg 100` and `jpeg 90`,
   pixels by file). kb only ever asks Chrome for PNG frames, so it no longer
   decodes JPEG, and depends on one fewer crate (`zune-jpeg`).

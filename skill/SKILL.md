@@ -177,6 +177,10 @@ When something looks wrong or does nothing:
 Also:
 
 - **Dark mode:** `scheme dark` (or `light`, or `auto` to follow the terminal).
+- **ASCII mode:** `ascii on` draws the page in the user's pane in
+  characters (`letters` for ASCII art, `off` for pixels again; no mode says
+  which). It changes only what the user sees: `screenshot` and `text` are
+  the same either way.
 - **Slow network:** `throttle slow` (or `fast`, `offline`), then `throttle off`.
 - **Phone layout:** `status` shows the viewport and whether it was set;
   `viewport 375x800`, look (`text` or a screenshot), then
