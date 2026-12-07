@@ -74,7 +74,11 @@ pub struct Security {
 
 impl Security {
     pub fn new() -> io::Result<Self> {
-        let sddl = wide(format!("D:P(A;OICI;FA;;;{})", sid_name()?));
+        // The owner is named, not left to the default: what an elevated
+        // administrator makes otherwise belongs to the Administrators group,
+        // and `protect` would then refuse kb's own folders as another user's.
+        let sid = sid_name()?;
+        let sddl = wide(format!("O:{sid}D:P(A;OICI;FA;;;{sid})"));
         let mut descriptor = std::ptr::null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
