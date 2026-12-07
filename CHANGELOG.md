@@ -6,6 +6,9 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- The logo, and the light that circles it while the first page loads, are
+  drawn in sixel too: in Windows Terminal, where there was only a black
+  pane until the page came.
 - ASCII mode draws text in its own colour when the page sets it with
   `color-mix()`, `oklch()`, `lab()` or `color()`. Such text was drawn black,
   which on a dark page left it unreadable: the body text of sites built
