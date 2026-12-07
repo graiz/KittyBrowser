@@ -155,15 +155,12 @@ impl Drop for Security {
 /// hasher. Nothing depends on it being secret: what kb makes under it has
 /// an owner-only DACL and is created new, failing if it is there already.
 pub fn random_name() -> String {
-    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::hash::BuildHasher;
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
-    let half = |salt: u8| {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        (salt, std::process::id(), count, time).hash(&mut hasher);
-        hasher.finish()
-    };
+    let half =
+        |salt: u8| std::collections::hash_map::RandomState::new().hash_one((salt, std::process::id(), count, time));
     format!("{:016x}{:016x}", half(0), half(1))
 }
 
