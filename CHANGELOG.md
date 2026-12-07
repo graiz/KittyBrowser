@@ -6,6 +6,11 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- ASCII mode keeps its letters on long pages. The reader that finds the
+  text in view measured every text node in the document, and on a long page
+  (a Wikipedia article, an MDN reference) ran out of its 40 ms: kb then drew
+  the page's own text as blocks for five seconds and tried again. It now
+  passes over the parts of the page far from the window, and has 100 ms.
 - `kb ctl ascii` (and the MCP tool `ascii`) lets an agent draw the page in
   characters or in pixels again: `on`, `off`, `blocks` or `letters`, or no
   mode to ask how it is drawn. A headless kb, which has no pane, says so.
