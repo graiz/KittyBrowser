@@ -257,20 +257,11 @@ impl Claim {
     /// returns false once the app has gone.
     pub fn listen(self, deliver: impl Fn(Request) -> bool + Send + Clone + 'static) {
         std::thread::spawn(move || {
-            for stream in self.listener.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        let deliver = deliver.clone();
-                        std::thread::spawn(move || {
-                            if let Err(error) = serve(stream, deliver) {
-                                if error.kind() != io::ErrorKind::BrokenPipe {
-                                    eprintln!("kb: control connection failed: {error}");
-                                }
-                            }
-                        });
-                    }
-                    Err(error) => eprintln!("kb: accepting control connection: {error}"),
-                }
+            for stream in self.listener.incoming().flatten() {
+                let deliver = deliver.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(stream, deliver);
+                });
             }
         });
     }

@@ -215,15 +215,24 @@ impl Iterator for Listener {
     type Item = io::Result<Stream>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let handle = self.pending.take()?;
+        // The instance made after the last connection; if making it failed
+        // then, try again now, so that one failure does not end the listener.
+        let handle = match self.pending.take() {
+            Some(handle) => handle,
+            None => match create(&self.name, false) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    // Not at once again: the caller asks for the next straight away.
+                    std::thread::sleep(Duration::from_millis(100));
+                    return Some(Err(error));
+                }
+            },
+        };
         let stream = Stream::new(handle);
         let result =
             stream.operation(|operation| unsafe { ConnectNamedPipe(stream.handle.as_raw_handle(), operation) }, None);
         // Keep an available instance before handing this connection to a thread.
-        match create(&self.name, false) {
-            Ok(handle) => self.pending = Some(handle),
-            Err(e) => return Some(Err(e)),
-        }
+        self.pending = create(&self.name, false).ok();
         // An early client needs no OVERLAPPED completion: it is connected already.
         Some(match result {
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(stream),
