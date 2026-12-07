@@ -1,8 +1,10 @@
 //! The logo shown in the middle of a black pane until the first page is
 //! drawn, with a light travelling round its ring, as Internet Explorer's
-//! logo spun while it loaded.
+//! logo spun while it loaded. It is a kitty image where the terminal draws
+//! those, and a sixel image where it draws sixel instead.
 
 use crate::term::graphics::{self, Pixels};
+use crate::term::sixel;
 use std::time::{Duration, Instant};
 
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
@@ -14,6 +16,9 @@ const FRAMES: usize = 48;
 /// The time between frames while a page loads. With none loading the logo
 /// holds still, a home screen that costs nothing.
 pub const FRAME_GAP: Duration = Duration::from_millis(60);
+/// In sixel every other frame is drawn, so the light goes round as fast with
+/// half as much sent: a sixel frame is the whole logo again, in text.
+const SIXEL_STEP: usize = 2;
 
 /// The logo is drawn from assets/logo.svg, whose viewBox starts here and is
 /// this wide; logo.png is rendered from it with
@@ -35,13 +40,34 @@ pub struct Splash {
     last: Option<Instant>,
     /// Whether the frame on screen is the still one.
     still: bool,
+    /// Drawn as a sixel image: the terminal has no kitty graphics.
+    sixel: bool,
+    /// In sixel, the pane the black was painted for, in cells and their
+    /// size: it is painted once, not under each frame, since writing over
+    /// a sixel image takes it off the screen.
+    painted: Option<(u16, u16, (u32, u32))>,
+    /// In sixel, the frames as sixel images of the size in pixels given
+    /// first, each made when first drawn and kept: making one costs more
+    /// than sending it. The last is the logo at rest.
+    encoded: ((u32, u32), Vec<Option<Vec<u8>>>),
 }
 
 impl Splash {
-    pub fn new() -> Option<Splash> {
+    /// The logo, to be drawn as a sixel image if `sixel`, as a kitty image
+    /// otherwise.
+    pub fn new(sixel: bool) -> Option<Splash> {
         let logo = graphics::decode_png(LOGO, Vec::new()).filter(|logo| logo.alpha)?;
         let frames = (0..FRAMES).map(|n| frame(&logo, n)).collect();
-        Some(Splash { logo, frames, next: 0, last: None, still: false })
+        Some(Splash {
+            logo,
+            frames,
+            next: 0,
+            last: None,
+            still: false,
+            sixel,
+            painted: None,
+            encoded: ((0, 0), Vec::new()),
+        })
     }
 
     /// Whether it is time for the next frame: while `loading`, one each
@@ -55,18 +81,28 @@ impl Splash {
         match self.last {
             None => Some(Duration::ZERO),
             Some(_) if !loading => (!self.still).then_some(Duration::ZERO),
-            Some(last) => Some(FRAME_GAP.saturating_sub(last.elapsed())),
+            Some(last) => Some(self.gap().saturating_sub(last.elapsed())),
+        }
+    }
+
+    /// The time between frames while a page loads.
+    fn gap(&self) -> Duration {
+        if self.sixel {
+            FRAME_GAP * SIXEL_STEP as u32
+        } else {
+            FRAME_GAP
         }
     }
 
     /// Append the escapes that draw the next frame in the middle of a
     /// `cols` x `rows` area of `cell`-pixel cells whose top row is `top`.
-    /// Needs a terminal that reads files. The light travels round the ring
-    /// while `loading`, and rests otherwise.
+    /// As a kitty image it needs a terminal that reads files. The light
+    /// travels round the ring while `loading`, and rests otherwise.
     pub fn draw(&mut self, out: &mut Vec<u8>, cols: u16, rows: u16, cell: (u32, u32), top: u16, loading: bool) {
+        let shown = if loading { self.next } else { FRAMES };
         let pixels = if loading { &self.frames[self.next] } else { &self.logo };
         if loading {
-            self.next = (self.next + 1) % FRAMES;
+            self.next = (self.next + if self.sixel { SIXEL_STEP } else { 1 }) % FRAMES;
         }
         self.still = !loading;
         self.last = Some(Instant::now());
@@ -80,12 +116,31 @@ impl Splash {
             ((size * pixels.height as f64 / pixels.width as f64 / cell.1 as f64).round() as u16).clamp(1, rows);
         let (col, row) = ((cols - width) / 2 + 1, top + (rows - height) / 2);
 
-        // Paint the pane black around the logo.
-        let blank = " ".repeat(cols as usize);
-        for line in top..top + rows {
-            out.extend_from_slice(format!("\x1b[{line};1H{BLACK}{blank}").as_bytes());
+        if self.sixel {
+            let place = (cols, rows, cell);
+            if self.painted != Some(place) {
+                self.painted = Some(place);
+                paint_black(out, cols, rows, top);
+            }
+            let size = (width as u32 * cell.0, height as u32 * cell.1);
+            if self.encoded.0 != size {
+                self.encoded = (size, vec![None; FRAMES + 1]);
+            }
+            let image = &mut self.encoded.1[shown];
+            if image.is_none() {
+                *image = sixel::image(pixels, size.0, size.1);
+            }
+            // A sixel image goes where the cursor is. The logo ends above
+            // the pane's last row, so the screen doesn't scroll for it.
+            if let Some(image) = image {
+                out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
+                out.extend_from_slice(image);
+            }
+            return;
         }
-        out.extend_from_slice(b"\x1b[0m");
+
+        // Paint the pane black around the logo.
+        paint_black(out, cols, rows, top);
 
         if let Ok(path) = graphics::write_frame(&pixels.data) {
             out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
@@ -97,20 +152,42 @@ impl Splash {
     /// uncovered the logo.
     pub fn again(&mut self) {
         self.last = None;
+        self.painted = None;
     }
 
-    /// Append the escape that takes the logo away, leaving its black: it is
-    /// an image above the text, so it would cover a box drawn over it.
-    pub fn hide(out: &mut Vec<u8>) {
-        out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2\x1b\\").as_bytes());
+    /// Append the escape that takes the logo away, leaving its black: as a
+    /// kitty image it is above the text, so it would cover a box drawn over
+    /// it. A sixel image is in the cells, and the box is drawn over it. The
+    /// logo is then left alone until `again`, or while `loading` until the
+    /// next frame would be due, when this is called again.
+    pub fn hide(&mut self, out: &mut Vec<u8>, loading: bool) {
+        if !self.sixel {
+            out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2\x1b\\").as_bytes());
+        }
+        self.still = !loading;
+        self.last = Some(Instant::now());
     }
 
     /// Append the escapes that remove the logo and its black, from the row
     /// `top` down. The page is drawn under cells with a colour of their own,
     /// so they must go before it can show.
-    pub fn remove(out: &mut Vec<u8>, top: u16) {
-        out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2\x1b\\\x1b[0m\x1b[{top};1H\x1b[J").as_bytes());
+    pub fn remove(&self, out: &mut Vec<u8>, top: u16) {
+        if !self.sixel {
+            out.extend_from_slice(format!("\x1b_Ga=d,d=I,i={ID},q=2\x1b\\").as_bytes());
+        }
+        // In sixel the logo is in the cells, and goes with them.
+        out.extend_from_slice(format!("\x1b[0m\x1b[{top};1H\x1b[J").as_bytes());
     }
+}
+
+/// Append the escapes that paint `rows` rows of `cols` cells black, from
+/// the row `top` down.
+fn paint_black(out: &mut Vec<u8>, cols: u16, rows: u16, top: u16) {
+    let blank = " ".repeat(cols as usize);
+    for line in top..top + rows {
+        out.extend_from_slice(format!("\x1b[{line};1H{BLACK}{blank}").as_bytes());
+    }
+    out.extend_from_slice(b"\x1b[0m");
 }
 
 /// Where the light is at `turn` (0 to 1 round the ring), in SVG units, and
@@ -176,6 +253,9 @@ mod tests {
             next: 0,
             last,
             still,
+            sixel: false,
+            painted: None,
+            encoded: ((0, 0), Vec::new()),
         };
         // The first frame is drawn either way.
         assert!(splash(None, false).due(false) && splash(None, false).due(true));
@@ -193,8 +273,51 @@ mod tests {
     }
 
     #[test]
+    fn in_sixel_the_black_is_painted_once_and_each_frame_is_made_once() {
+        let mut splash = Splash::new(true).expect("the logo is an RGBA PNG");
+        let mut first = Vec::new();
+        splash.draw(&mut first, 80, 24, (10, 20), 2, true);
+        let first = String::from_utf8_lossy(&first).into_owned();
+        // Black cells, then a sixel image at the cursor, and no kitty escape.
+        assert!(first.contains(BLACK) && first.contains("P") && !first.contains("_G"), "{first:?}");
+        assert_eq!(splash.next, SIXEL_STEP);
+        let mut second = Vec::new();
+        splash.draw(&mut second, 80, 24, (10, 20), 2, true);
+        let second = String::from_utf8_lossy(&second).into_owned();
+        assert!(!second.contains(BLACK) && second.contains("P"), "{second:?}");
+        assert_eq!(splash.encoded.1.iter().flatten().count(), 2);
+        // Another size of pane: the black again, and the frames anew.
+        splash.draw(&mut Vec::new(), 100, 30, (10, 20), 2, false);
+        assert_eq!(splash.encoded.1.iter().flatten().count(), 1);
+        assert_eq!(splash.painted, Some((100, 30, (10, 20))));
+        // Something covered it: all of it is drawn again.
+        splash.again();
+        assert!(splash.painted.is_none() && splash.due(false));
+        // Taking it away sends nothing kitty's either.
+        let mut gone = Vec::new();
+        splash.remove(&mut gone, 2);
+        assert_eq!(gone, b"[0m[2;1H[J");
+    }
+
+    #[test]
+    fn a_hidden_logo_waits_as_a_drawn_one_does() {
+        for sixel in [false, true] {
+            let mut splash = Splash::new(sixel).expect("the logo is an RGBA PNG");
+            let mut out = Vec::new();
+            splash.hide(&mut out, false);
+            assert_eq!(out.is_empty(), sixel);
+            // Nothing loading: nothing to wake for until it is shown again.
+            assert!(splash.wait(false).is_none());
+            splash.hide(&mut out, true);
+            assert!(splash.wait(true).is_some_and(|wait| !wait.is_zero()));
+            splash.again();
+            assert!(splash.due(false));
+        }
+    }
+
+    #[test]
     fn logo_decodes_and_the_light_moves() {
-        let splash = Splash::new().expect("the logo is an RGBA PNG");
+        let splash = Splash::new(false).expect("the logo is an RGBA PNG");
         assert_eq!(splash.frames.len(), FRAMES);
         assert_ne!(splash.frames[0].data, splash.frames[FRAMES / 2].data);
         // The near half of the ring is in front, the far half partly behind.
