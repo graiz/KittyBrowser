@@ -12,8 +12,11 @@ Notable changes to kb. The format follows
   Linux, and on Windows a new PowerShell script (`irm
   https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 |
   iex`) that puts kb in `%LOCALAPPDATA%\Programs\kb` and adds it to the
-  PATH. The README's install section is shorter, with the other ways to
-  install folded away.
+  PATH.
+- The README is short: what kb is, installing, and three steps to use it
+  with Claude Code. The keys, terminals, agent commands, configuration and
+  troubleshooting moved to docs/USING.md, docs/AGENT-GUIDE.md,
+  docs/CONFIGURATION.md and docs/TROUBLESHOOTING.md.
 - ASCII mode draws text in its own colour when the page sets it with
   `color-mix()`, `oklch()`, `lab()` or `color()`. Such text was drawn black,
   which on a dark page left it unreadable: the body text of sites built
