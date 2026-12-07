@@ -13,8 +13,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-All four must pass before a change is done; CI runs them on macOS, Linux
-and Windows. To check the Linux build from a Mac: `rustup target add
+All four must pass before a change is done. CI runs the last three on
+macOS, Linux and Windows (fmt on Linux only), and the release workflow does
+the release builds. To check the Linux build from a Mac: `rustup target add
 x86_64-unknown-linux-gnu`, then `cargo clippy --target
 x86_64-unknown-linux-gnu -- -D warnings`. The Windows build likewise:
 `rustup target add x86_64-pc-windows-msvc`, then `cargo clippy
@@ -105,7 +106,7 @@ tests/smoke.rs         a headless kb driven with kb ctl, with KB_SMOKE=1
 3. Prefer failing loudly to a false success: a click that didn't land, a
    hidden element, a page that didn't load.
 4. Update `skill/SKILL.md` if agents should know about it, and the command
-   list in README.md.
+   list in docs/AGENT-GUIDE.md.
 5. Try it in a running kb on a real page, and on the failure cases.
 
 The skill is compiled into the binary; after changing `skill/SKILL.md`, run

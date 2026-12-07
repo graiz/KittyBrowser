@@ -66,7 +66,8 @@ main() {
   case "$(uname -s)" in
     Darwin) os=apple-darwin ;;
     Linux) os=unknown-linux-gnu ;;
-    *) fail "kb runs on macOS and Linux (on Windows, use WSL 2)" ;;
+    MINGW* | MSYS* | CYGWIN*) fail "on Windows, install kb from PowerShell: irm https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 | iex" ;;
+    *) fail "kb runs on macOS, Linux and Windows; there is no build for $(uname -s)" ;;
   esac
   case "$(uname -m)" in
     arm64 | aarch64) arch=aarch64 ;;

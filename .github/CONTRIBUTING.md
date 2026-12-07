@@ -32,7 +32,7 @@ A pull request is likely to be merged quickly when it:
   --all-targets -- -D warnings`, on macOS and Linux;
 - **has tests** for logic that can be tested without Chrome (parsing, URLs,
   command arguments), and says what was checked by hand in a running kb;
-- **updates the docs** it affects: README.md for users, `skill/SKILL.md` for
+- **updates the docs** it affects: README.md and docs/USING.md for users, `skill/SKILL.md` for
   agents, docs/ARCHITECTURE.md for design decisions, and CHANGELOG.md under
   "Unreleased";
 - **matches the code around it** and adds no dependency without a reason
