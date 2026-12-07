@@ -360,6 +360,10 @@ pub fn leave() {
         } {
             write_past_the_writer(LEAVE);
         }
+        // As below: replies still on their way are dropped, not left for the
+        // shell to read as typed text.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        windows::discard_input();
         restore();
     }
     #[cfg(unix)]

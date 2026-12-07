@@ -25,6 +25,7 @@ pub fn enter_raw() -> io::Result<()> {
         }
         let mut saved = ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
         saved.get_or_insert((input, output));
+        SetConsoleCtrlHandler(Some(closing), 1);
         let raw = raw_input_mode(input);
         if SetConsoleMode(stdout, output | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
             return Err(io::Error::last_os_error());
@@ -36,6 +37,36 @@ pub fn enter_raw() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Set once the console is closing, the user is logging off or Ctrl+Break
+/// was pressed: `read_events` then says the terminal has gone, and kb quits
+/// as it does when a Unix terminal closes.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// How long kb is given to quit once the console is closing. Windows ends
+/// the process five seconds after it tells it, whatever kb is doing.
+const CLOSING_WAIT: Duration = Duration::from_secs(4);
+
+/// The console's control handler. Windows ends the process when this
+/// returns, so it waits while kb quits by itself: without that the job
+/// object would kill Chrome before it wrote its cookies down, the control
+/// pipe's file would be left, and after Ctrl+Break the shell would be left
+/// in kb's console modes. Ctrl+C is not handled here: in raw mode it comes
+/// as a key.
+unsafe extern "system" fn closing(event: u32) -> windows_sys::core::BOOL {
+    if matches!(event, CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+        CLOSING.store(true, Ordering::SeqCst);
+        // kb exiting ends this thread too. If it hasn't by then, the
+        // default handler ends it.
+        std::thread::sleep(CLOSING_WAIT);
+    }
+    0
+}
+
+/// Drop what the console has sent and kb hasn't read.
+pub fn discard_input() {
+    unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
 }
 
 pub fn restore() {
@@ -58,6 +89,11 @@ thread_local! {
 /// records. `None` when nothing came, or when `wanted` says, once something
 /// has, that it isn't to be read after all.
 fn read_records(timeout: Duration, wanted: impl Fn() -> bool) -> io::Result<Option<Vec<INPUT_RECORD>>> {
+    // Before the mode is put right below: once an editor has the console,
+    // its mode is the editor's.
+    if !wanted() {
+        return Ok(None);
+    }
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     // Console modes are shared with the hosting shell and other attached clients.
     let mut mode = 0;
@@ -123,6 +159,9 @@ const ESC_WAIT: Duration = Duration::from_millis(10);
 /// when `paused` is set by the time it did: the keys are then left for
 /// whoever has the console (an editor). As the Unix `read_events`.
 pub fn read_events(parser: &mut Parser, paused: &AtomicBool) -> io::Result<Option<(Vec<Event>, usize)>> {
+    if CLOSING.load(Ordering::SeqCst) {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal closed"));
+    }
     let wanted = || !paused.load(Ordering::SeqCst);
     let Some(mut records) = read_records(Duration::from_millis(50), wanted)? else { return Ok(None) };
     let (mut bytes, mut events, mut read) = (Vec::new(), Vec::new(), 0);
