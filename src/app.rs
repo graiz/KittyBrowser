@@ -677,23 +677,15 @@ fn browse(
     let input = tx.clone();
     std::thread::spawn(move || {
         let mut parser = Parser::default();
-        let mut buf = [0; 4096];
         loop {
-            // While an editor has the terminal, its keys are its own. The
-            // descriptor is read directly, with nothing buffered in between,
-            // so that what poll says is there is all there is.
+            // While an editor has the terminal, its keys are its own.
             if INPUT_PAUSED.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            let mut ready = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut ready, 1, 50) } <= 0 || INPUT_PAUSED.load(Ordering::SeqCst) {
-                continue;
-            }
-            let read = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-            match usize::try_from(read) {
-                Ok(n) if n > 0 => {
-                    for event in parser.feed(&buf[..n]) {
+            match term::read_events(&mut parser, &INPUT_PAUSED) {
+                Ok(Some((events, n))) => {
+                    for event in events {
                         if let Event::Mouse(Mouse { kind: MouseKind::Wheel(dx, dy), x, y, .. }) = &event {
                             crate::trace::event("tick", format_args!("{dx}\t{dy}\t{x},{y}\t{n} bytes"));
                         }
@@ -702,9 +694,8 @@ fn browse(
                         }
                     }
                 }
-                // Interrupted, as by a resize: read again.
-                Err(_) if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-                _ => {
+                Ok(None) => {}
+                Err(_) => {
                     let _ = input.send(Msg::TermClosed);
                     return;
                 }
@@ -2067,7 +2058,7 @@ impl App {
                         }
                     }
                     _ => {
-                        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
+                        let home = crate::platform::home_or_root();
                         let start = self.last_folder.clone().unwrap_or(home);
                         self.picker = Some(Picker::new(question.id, *multiple, accept, &question.url, &start));
                         self.close_help();
@@ -2126,7 +2117,7 @@ impl App {
     /// The mouse while the page asks something: only the box answers it.
     fn modal_mouse(&mut self, mouse: Mouse) -> bool {
         let (cell_w, cell_h) = self.cell();
-        let (col, row) = if self.pixel_mouse {
+        let (col, row) = if self.pixel_mouse && !mouse.cell_coordinates {
             (mouse.x as usize / cell_w.max(1) as usize + 1, mouse.y as usize / cell_h.max(1) as usize + 1)
         } else {
             (mouse.x as usize, mouse.y as usize)
@@ -2451,14 +2442,23 @@ impl App {
         let editor = ["VISUAL", "EDITOR"]
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
-            .unwrap_or_else(|| "vi".to_owned());
+            .unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "vi" }.to_owned());
         INPUT_PAUSED.store(true, Ordering::SeqCst);
         term::leave();
         term::lend(true);
         // Through the shell, as $EDITOR can carry arguments (code --wait);
         // the file is passed as $1, never read as part of the command.
+        #[cfg(unix)]
         let child =
             std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(&path).spawn();
+        // Through cmd for the same reason. cmd has no $1, so the path goes in
+        // the command, quoted: a Windows path can't hold a quote to end it.
+        // /S takes the outer quotes off and leaves the rest as it is.
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd").raw_arg(format!("/S /C \"{editor} \"{}\"\"", path.display())).spawn()
+        };
         match child {
             Ok(child) => self.editor = Some((child, editor)),
             Err(error) => {
@@ -2803,7 +2803,7 @@ impl App {
         // click anywhere else closes it.
         if let (true, Some(rect)) = (self.menu.is_some(), self.menu_rect) {
             let (cell_w, cell_h) = self.cell();
-            let (col, row) = if self.pixel_mouse {
+            let (col, row) = if self.pixel_mouse && !mouse.cell_coordinates {
                 (mouse.x as usize / cell_w.max(1) as usize + 1, mouse.y as usize / cell_h.max(1) as usize + 1)
             } else {
                 (mouse.x as usize, mouse.y as usize)
@@ -2832,7 +2832,7 @@ impl App {
         let (cell_w, cell_h) = (cell_w as f64, cell_h as f64);
         // Position in device pixels from the pane's top left. Cell reports
         // are taken at the middle of the cell.
-        let (px, py) = if self.pixel_mouse {
+        let (px, py) = if self.pixel_mouse && !mouse.cell_coordinates {
             (mouse.x as f64, mouse.y as f64)
         } else {
             ((mouse.x as f64 - 0.5) * cell_w, (mouse.y as f64 - 0.5) * cell_h)

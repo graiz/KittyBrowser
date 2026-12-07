@@ -15,6 +15,7 @@ pub const TERMINALS: &[(&str, &str)] = &[
     ("kitty", "https://sw.kovidgoyal.net/kitty"),
     ("WezTerm", "https://wezterm.org"),
     ("Rex", "https://www.superlogical.com"),
+    ("Windows Terminal", "https://aka.ms/terminal"),
 ];
 
 /// How long kb waits for the terminal to say whether it draws kitty
@@ -66,6 +67,9 @@ fn terminal_name(program: Option<&str>, term: &str, rex: bool) -> Option<String>
 }
 
 fn terminal_name_here() -> Option<String> {
+    if std::env::var_os("WT_SESSION").is_some() {
+        return Some("Windows Terminal".to_owned());
+    }
     terminal_name(
         std::env::var("TERM_PROGRAM").ok().as_deref(),
         &std::env::var("TERM").unwrap_or_default(),
@@ -79,9 +83,15 @@ fn terminal_list() -> String {
 }
 
 /// The terminals kb draws kitty graphics in: not WezTerm, where it draws
-/// sixel.
+/// sixel, nor Windows Terminal, which has only sixel.
 fn kitty_terminal_list() -> String {
-    list(TERMINALS.iter().map(|(name, _)| *name).filter(|name| *name != "WezTerm").collect())
+    list(
+        TERMINALS
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !["WezTerm", "Windows Terminal"].contains(name))
+            .collect(),
+    )
 }
 
 /// Names as a sentence lists them: "a, b or c".
@@ -179,7 +189,10 @@ pub fn run() -> i32 {
         Some(multiplexer) => report.note("terminal", &format!("{name}, through {multiplexer}")),
         None => report.note("terminal", &name),
     }
-    let terminal = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    let terminal = {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    };
     let draws = crate::term::graphics(ASK_DOCTOR);
     let wezterm = crate::term::in_wezterm();
     match (draws.map(|support| (support, support.best(wezterm))), multiplexer_here()) {
@@ -242,21 +255,27 @@ pub fn run() -> i32 {
             let probe = dir.join(".doctor");
             match std::fs::write(&probe, "") {
                 Ok(()) => {
+                    #[cfg(unix)]
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::remove_file(&probe);
-                    let mode = std::fs::metadata(&dir).map_or(0o700, |file| file.permissions().mode() & 0o777);
-                    if mode & 0o077 == 0 {
-                        report.ok("data", &dir.display().to_string());
-                    } else {
-                        report.note(
-                            "data",
-                            &format!(
-                                "{} is mode {mode:o}, and this filesystem won't let kb make it private: other \
+                    #[cfg(unix)]
+                    {
+                        let mode = std::fs::metadata(&dir).map_or(0o700, |file| file.permissions().mode() & 0o777);
+                        if mode & 0o077 == 0 {
+                            report.ok("data", &dir.display().to_string());
+                        } else {
+                            report.note(
+                                "data",
+                                &format!(
+                                    "{} is mode {mode:o}, and this filesystem won't let kb make it private: other \
                                  users may reach your sign-ins and kb's socket, which runs script in your pages",
-                                dir.display()
-                            ),
-                        );
+                                    dir.display()
+                                ),
+                            );
+                        }
                     }
+                    #[cfg(windows)]
+                    report.ok("data", &format!("{} (current-user ACL)", dir.display()));
                 }
                 Err(error) => report.fail("data", &format!("can't write in {}: {error}", dir.display())),
             }
@@ -316,7 +335,7 @@ mod tests {
         // Ghostty's name, passed on through something kb didn't recognise.
         assert!(why_no_graphics(None, Some("Ghostty")).contains("and this terminal supports neither"));
         assert!(why_no_graphics(Some("Zellij"), Some("Ghostty")).contains("inside Zellij,"));
-        assert_eq!(terminal_list(), "Ghostty, kitty, WezTerm or Rex");
+        assert_eq!(terminal_list(), "Ghostty, kitty, WezTerm, Rex or Windows Terminal");
         assert_eq!(kitty_terminal_list(), "Ghostty, kitty or Rex");
     }
 

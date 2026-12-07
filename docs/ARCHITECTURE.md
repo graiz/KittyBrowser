@@ -755,6 +755,44 @@ and the skill to go on: three building pages, three browsing real sites, and
 three judging the skill for development, research and QA. Still open: the
 cause of the clicks that don't arrive.
 
+## Windows
+
+The same kb, with the operating system behind `cfg` gates; what is drawn,
+and how, is the same as on Unix.
+
+- **Console** (`term/windows.rs`). Raw mode is console modes: VT input and
+  output on, line input, echo and quick edit off, saved and restored on
+  leaving. The modes are shared with the shell and anything else attached,
+  so each read puts them back if something changed them. Keys come as VT
+  sequences, one console record per character and at most 64 to a read, so
+  a sequence can be cut just after its Esc; when a read ends in a lone Esc,
+  the reader waits 10 ms for the rest before handing it to the parser,
+  which then reads a lone Esc as the key as it does on Unix. Mouse records
+  are turned into mouse events in cells (`Mouse::cell_coordinates`), as the
+  console reports them, whatever the pixel mode. Keys in Windows Terminal's
+  win32-input-mode (`CSI ... _`) are decoded too. The pane's size in cells
+  is the console window's; its cell size in pixels comes from `CSI 16 t`.
+- **Graphics.** As on Unix, `term::graphics` asks the kitty question and
+  DA1, through the console, and `Support::best` chooses. Windows Terminal
+  answers with sixel and no kitty graphics, so pages are drawn by
+  `sixel.rs`; there is no Windows drawing path of its own. The clipboard is
+  OSC 52, as everywhere.
+- **Chrome** (`engine/windows.rs`). Chrome inherits only its two pipe
+  handles, through a process attribute handle list, and is told them with
+  `--remote-debugging-io-pipes`. A job object that kills on close holds the
+  browser and its children, so they go with kb, a crash included. A
+  headless kb starts without a console, its output a pipe with only the
+  handles it needs, so that whoever started it isn't kept waiting.
+- **Files and control** (`files_windows.rs`, `control_windows.rs`). Private
+  folders and files have a protected DACL for the user alone, in place of
+  Unix modes, and folders that are reparse points are refused. The data
+  folder is `%LOCALAPPDATA%\KittyBrowser`. A kb's control socket is a named
+  pipe with a name new each run, which refuses remote clients and has the
+  same DACL; the file in the data folder that a Unix socket would be names
+  it. A client checks that the pipe's server runs as the same user, and a
+  kb removes the file only if it is still its own. A file lock keeps two
+  kbs starting together from taking the same instance.
+
 ## Open questions
 
 - Which faster graphics transmissions do kitty, Ghostty and WezTerm accept?

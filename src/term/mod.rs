@@ -8,11 +8,16 @@ pub mod layers;
 pub mod page;
 pub mod sixel;
 pub mod size;
+#[cfg(windows)]
+mod windows;
 
 use std::io::{self, Write};
 use std::sync::OnceLock;
 
+#[cfg(unix)]
 static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
+#[cfg(windows)]
+pub use windows::{enter_raw, read_events, restore};
 
 /// Alternate screen, hidden cursor, mouse reporting (any motion, SGR
 /// encoding, pixel coordinates if offered), focus reports and bracketed
@@ -247,6 +252,7 @@ fn drain(limit: std::time::Duration) -> bool {
 
 /// Write `bytes` to the terminal now, past the writer and its lock on
 /// stdout, giving up after a moment if the terminal isn't reading.
+#[cfg(unix)]
 fn write_past_the_writer(bytes: &[u8]) {
     use std::os::unix::fs::OpenOptionsExt;
     // The terminal opened afresh, not stdout made non-blocking: stdout
@@ -269,6 +275,22 @@ fn write_past_the_writer(bytes: &[u8]) {
     }
 }
 
+#[cfg(windows)]
+fn write_past_the_writer(bytes: &[u8]) {
+    use std::os::windows::io::AsRawHandle;
+    let bytes = [b"\x1b\\".as_slice(), bytes].concat();
+    let (done, finished) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        if let Ok(mut console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+            let _ = console.write_all(&bytes);
+        }
+        let _ = done.send(());
+    });
+    if finished.recv_timeout(std::time::Duration::from_millis(200)).is_err() {
+        unsafe { windows_sys::Win32::System::IO::CancelSynchronousIo(writer.as_raw_handle()) };
+    }
+}
+
 /// Ask the terminal for its cell size in pixels; the answer arrives as an
 /// `input::Event::CellSize`.
 pub fn query_cell_size() {
@@ -277,6 +299,13 @@ pub fn query_cell_size() {
 
 /// Put the terminal in raw mode and take over the screen.
 pub fn enter() -> io::Result<()> {
+    enter_raw()?;
+    write(ENTER);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn enter_raw() -> io::Result<()> {
     unsafe {
         if libc::isatty(0) == 0 || libc::isatty(1) == 0 {
             return Err(io::Error::other("needs to run in a terminal"));
@@ -291,13 +320,53 @@ pub fn enter() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    write(ENTER);
     Ok(())
+}
+
+/// Read what the terminal has sent, waiting up to 50 ms, as events, and how
+/// many bytes they came from. `None` when nothing came, the read was
+/// interrupted (as by a resize), or `paused` is set by the time it came:
+/// the keys are then left for whoever has the terminal (an editor). The
+/// descriptor is read directly, with nothing buffered in between, so that
+/// what poll says is there is all there is. An error means the terminal
+/// has gone.
+#[cfg(unix)]
+pub fn read_events(
+    parser: &mut input::Parser,
+    paused: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<(Vec<input::Event>, usize)>> {
+    let mut ready = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut ready, 1, 50) } <= 0 || paused.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let mut buf = [0; 4096];
+    let read = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+    match usize::try_from(read) {
+        Ok(n) if n > 0 => Ok(Some((parser.feed(&buf[..n]), n))),
+        Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => Ok(None),
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal closed")),
+    }
 }
 
 /// Undo `enter`, and remove the frames left for the terminal. Safe to call
 /// more than once, or without `enter`.
 pub fn leave() {
+    #[cfg(windows)]
+    {
+        let second = std::time::Duration::from_secs(1);
+        if !drain(second) || {
+            write(LEAVE);
+            !drain(second)
+        } {
+            write_past_the_writer(LEAVE);
+        }
+        // As below: replies still on their way are dropped, not left for the
+        // shell to read as typed text.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        windows::discard_input();
+        restore();
+    }
+    #[cfg(unix)]
     if let Some(termios) = ORIGINAL.get() {
         // The way back out goes even when the terminal stopped reading what
         // was queued, which is then dropped.
@@ -372,7 +441,31 @@ pub fn in_wezterm() -> bool {
 /// as nothing fails between this and `enter`; otherwise it is the shell,
 /// which reads them as typed text.
 pub fn graphics(limit: std::time::Duration) -> Option<Support> {
-    const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+    let answer = ask(GRAPHICS_QUERY, limit)?;
+    let mut draws = graphics_answer(&answer);
+    // tmux answers the question itself, with sixel whether or not the
+    // terminal it runs in has it; tmux's list of what that terminal can do
+    // says.
+    if let Some(support) = draws.as_mut().filter(|support| support.sixel) {
+        if std::env::var_os("TMUX").is_some() {
+            support.sixel = tmux_features().is_some_and(|features| has_feature(&features, "sixel"));
+        }
+    }
+    if draws.is_some_and(|draws| !draws.kitty) {
+        // Such a terminal shows the kitty question as text: wipe its line.
+        write(b"\r\x1b[2K");
+    }
+    draws
+}
+
+/// The kitty graphics question, then the attributes question (DA1).
+const GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+
+/// Ask the terminal `query` in raw mode and read its replies until
+/// `graphics_answer` can tell what they say, or `limit` passes. `None` when
+/// kb isn't in a terminal.
+#[cfg(unix)]
+fn ask(query: &[u8], limit: std::time::Duration) -> Option<Vec<u8>> {
     let mut answer = Vec::new();
     unsafe {
         if libc::isatty(0) == 0 || libc::isatty(1) == 0 {
@@ -385,7 +478,7 @@ pub fn graphics(limit: std::time::Duration) -> Option<Support> {
         let mut raw = original;
         libc::cfmakeraw(&mut raw);
         libc::tcsetattr(0, libc::TCSANOW, &raw);
-        write(QUERY);
+        write(query);
         let deadline = std::time::Instant::now() + limit;
         while graphics_answer(&answer).is_none() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -402,21 +495,11 @@ pub fn graphics(limit: std::time::Duration) -> Option<Support> {
         }
         libc::tcsetattr(0, libc::TCSANOW, &original);
     }
-    let mut draws = graphics_answer(&answer);
-    // tmux answers the question itself, with sixel whether or not the
-    // terminal it runs in has it; tmux's list of what that terminal can do
-    // says.
-    if let Some(support) = draws.as_mut().filter(|support| support.sixel) {
-        if std::env::var_os("TMUX").is_some() {
-            support.sixel = tmux_features().is_some_and(|features| has_feature(&features, "sixel"));
-        }
-    }
-    if draws.is_some_and(|draws| !draws.kitty) {
-        // Such a terminal shows the kitty question as text: wipe its line.
-        write(b"\r\x1b[2K");
-    }
-    draws
+    Some(answer)
 }
+
+#[cfg(windows)]
+use windows::ask;
 
 /// What tmux says the terminal it is attached to can do, as a comma list.
 fn tmux_features() -> Option<String> {

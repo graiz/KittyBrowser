@@ -192,6 +192,8 @@ Also:
   Local pages (files, localhost, private addresses, `.local`, `.test`,
   `.vibe`) are never cached, so an edit always shows. Relative paths for
   `open` and `screenshot --out` start from your working directory.
+  On Windows, kb runs natively; local files are Windows paths, and
+  `screenshot --out -` writes the PNG itself to the output.
 
 ## QA and test scripts
 

@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/graiz/kittybrowser/actions/workflows/ci.yml"><img src="https://github.com/graiz/kittybrowser/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS, Linux and Windows">
   <img src="https://img.shields.io/badge/written%20in-Rust-orange" alt="Written in Rust">
 </p>
 
@@ -35,8 +35,10 @@ kb skill install                # teach Claude Code (or any agent with skills) t
 
 **Status:** early but usable, version 0.3. Used daily on macOS in Rex and
 Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
-work in kitty, and it builds on Linux, but those haven't been tested yet. Reports are welcome, and if kb is useful to
-you, a star helps other people find it.
+work in kitty, and it builds on Linux, but those haven't been tested yet. On
+Windows it runs natively in Windows Terminal, which is new ([Windows](#windows)).
+Reports are welcome, and if kb is useful to you, a star helps other people
+find it.
 
 ## Quick start
 
@@ -92,7 +94,8 @@ place, type `about:ascii` again, or run `kb ctl ascii off`.
 ## Install
 
 Each release has a prebuilt kb for macOS and Linux, on Apple Silicon, ARM
-and Intel. Install it whichever way suits you:
+and Intel, and from the next release on, for Windows too (see
+[Windows](#windows)). Install it whichever way suits you:
 
 ```sh
 brew install graiz/tap/kittybrowser     # Homebrew, on macOS or Linux
@@ -148,10 +151,35 @@ cargo install --path .
 
 ### Windows
 
-kb doesn't run natively on Windows: it needs a Unix terminal and Unix
-sockets. Use it inside WSL 2 with Chrome or Chromium installed on the Linux
-side, from a terminal with the kitty graphics protocol or sixel (Windows
-Terminal and WezTerm draw sixel). This is untested.
+kb runs natively on Windows 11, without WSL: in
+[Windows Terminal](https://aka.ms/terminal) (1.22 or later, which draws
+sixel), with Edge, Chrome, Chromium or Brave. Support is new: CI builds and
+tests it, and drives a headless kb with a real browser, but it hasn't had
+the daily use the Mac has. Reports are welcome.
+
+From the next release on, download the zip for your machine
+(`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` for ARM), and put
+the `kb.exe` in it on your PATH. Or build it from a clone, with Rust's MSVC toolchain and the Visual
+Studio C++ build tools (`cargo install kittybrowser` once it is released):
+
+```powershell
+cargo install --path .
+kb doctor
+kb https://example.com
+```
+
+The install script and Homebrew are for macOS and Linux. Set `KB_CHROME` to
+the browser's path if kb doesn't find it.
+
+kb keeps its profiles and settings in `%LOCALAPPDATA%\KittyBrowser`, which
+only you can open (an owner-only ACL), and `kb ctl`, `kb list` and `kb mcp`
+reach a kb through a named pipe that only you can open and nothing on the
+network can. Screenshots without `--out` go in a `screenshots` folder there;
+`--out -` writes the PNG to the output. Copying goes through the terminal
+(OSC 52), as elsewhere. View source opens Notepad unless `VISUAL` or
+`EDITOR` names another editor. Windows Terminal keeps some keys for itself
+(Ctrl+Tab, Ctrl+Shift+C); change its bindings, or kb's in
+`%LOCALAPPDATA%\KittyBrowser\keys`.
 
 ### Updating
 
