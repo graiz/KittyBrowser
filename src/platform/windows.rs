@@ -30,7 +30,7 @@ pub fn user_sid() -> io::Result<Vec<u8>> {
     process_sid(unsafe { GetCurrentProcess() })
 }
 
-pub fn process_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+fn process_sid(process: HANDLE) -> io::Result<Vec<u8>> {
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
@@ -68,6 +68,33 @@ pub fn sid_name() -> io::Result<String> {
     Ok(name)
 }
 
+/// Whether the user kb runs as owns the file, folder or pipe open at
+/// `handle`, which is of the kind `object`.
+pub fn owned_by_user(handle: HANDLE, object: SE_OBJECT_TYPE) -> io::Result<bool> {
+    let sid = user_sid()?;
+    let mut owner = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            object,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    // `owner` points into `descriptor`, so it is compared before that is freed.
+    let ours = unsafe { EqualSid(owner, sid.as_ptr().cast_mut().cast()) != 0 };
+    unsafe { LocalFree(descriptor) };
+    Ok(ours)
+}
+
 pub struct Security {
     descriptor: PSECURITY_DESCRIPTOR,
 }
@@ -103,27 +130,7 @@ impl Security {
     }
 
     pub fn protect(&self, handle: HANDLE) -> io::Result<()> {
-        let sid = user_sid()?;
-        let mut owner = std::ptr::null_mut();
-        let mut descriptor = std::ptr::null_mut();
-        let status = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        let ours = unsafe { EqualSid(owner, sid.as_ptr().cast_mut().cast()) != 0 };
-        unsafe { LocalFree(descriptor) };
-        if !ours {
+        if !owned_by_user(handle, SE_FILE_OBJECT)? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the folder belongs to another user"));
         }
         let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut());

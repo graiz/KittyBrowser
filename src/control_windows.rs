@@ -1,15 +1,21 @@
 //! Local-only, current-user named pipes behind the unchanged control protocol.
 
-use crate::platform::windows::{owned, sid_name, wide, Security};
+use crate::platform::windows::{owned, owned_by_user, sid_name, wide, Security};
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::IO::*;
+
+/// How long a client waits for a kb whose every pipe instance is taken. Long
+/// enough for one that is answering many clients; a kb that takes none in
+/// this long is stalled, not gone.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn lock(file: &std::fs::File) -> io::Result<()> {
     let mut operation: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -40,7 +46,11 @@ impl Stream {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid kb control endpoint"));
         }
         let name = wide(endpoint);
-        for _ in 0..2 {
+        let deadline = Instant::now() + BUSY_TIMEOUT;
+        loop {
+            // Identification only: until the owner is checked below, the
+            // server may be anyone who made a pipe of this name, and at the
+            // default level it could act as this user.
             let handle = unsafe {
                 CreateFileW(
                     name.as_ptr(),
@@ -48,20 +58,16 @@ impl Stream {
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     std::ptr::null_mut(),
                 )
             };
             match owned(handle) {
                 Ok(handle) => {
-                    let mut pid = 0;
-                    if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut pid) } == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
-                    if crate::platform::windows::process_sid(process.as_raw_handle())?
-                        != crate::platform::windows::user_sid()?
-                    {
+                    // The pipe's owner, not its server's process id: an id
+                    // can pass to another process, and a kb that is
+                    // elevated can't be asked whose it is.
+                    if !owned_by_user(handle.as_raw_handle(), SE_KERNEL_OBJECT)? {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "the control pipe belongs to another user",
@@ -69,15 +75,30 @@ impl Stream {
                     }
                     return Ok(Self::new(handle));
                 }
+                // Every instance is taken: a kb is there, and has others to
+                // answer first. Wait for it, as a Unix socket's backlog would.
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                    if unsafe { WaitNamedPipeW(name.as_ptr(), 1000) } == 0 {
-                        return Err(io::Error::last_os_error());
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "kb's control pipe is busy"));
                     }
+                    // Whatever this says, the open is tried again: the
+                    // instance it waited for can go to another client.
+                    unsafe { WaitNamedPipeW(name.as_ptr(), left.as_millis().clamp(1, 1000) as u32) };
                 }
                 Err(e) => return Err(e),
             }
         }
-        Err(io::Error::new(io::ErrorKind::TimedOut, "kb's control pipe is busy"))
+    }
+
+    /// Whether a kb listens at the endpoint the file at `path` names. One
+    /// that is there but too busy to take another client still counts:
+    /// only a kb that has gone leaves its number or name free.
+    pub fn listening(path: impl AsRef<Path>) -> bool {
+        match Self::connect(path) {
+            Ok(_) => true,
+            Err(error) => error.kind() == io::ErrorKind::TimedOut,
+        }
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
@@ -215,24 +236,20 @@ impl Iterator for Listener {
     type Item = io::Result<Stream>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // The instance made after the last connection; if making it failed
-        // then, try again now, so that one failure does not end the listener.
-        let handle = match self.pending.take() {
-            Some(handle) => handle,
-            None => match create(&self.name, false) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    // Not at once again: the caller asks for the next straight away.
-                    std::thread::sleep(Duration::from_millis(100));
-                    return Some(Err(error));
-                }
-            },
-        };
-        let stream = Stream::new(handle);
+        let stream = Stream::new(self.pending.take()?);
         let result =
             stream.operation(|operation| unsafe { ConnectNamedPipe(stream.handle.as_raw_handle(), operation) }, None);
-        // Keep an available instance before handing this connection to a thread.
-        self.pending = create(&self.name, false).ok();
+        // The next instance is made while this one is still open, so that kb
+        // always holds an instance of its pipe. With none, the name would be
+        // free for anyone to make, and an instance kb made after theirs would
+        // come under their access list, not kb's. So until it can be made,
+        // this connection waits.
+        self.pending = Some(loop {
+            match create(&self.name, false) {
+                Ok(handle) => break handle,
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        });
         // An early client needs no OVERLAPPED completion: it is connected already.
         Some(match result {
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(stream),
@@ -252,6 +269,7 @@ mod tests {
         let listener = Listener::bind(&marker).unwrap();
         crate::files::write_new(&marker, listener.endpoint().as_bytes(), 0o600).unwrap();
         let mut client = Stream::connect(&marker).unwrap();
+        let (finished, done) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let mut listener = listener.incoming();
             let mut stream = listener.next().unwrap().unwrap();
@@ -260,7 +278,9 @@ mod tests {
             assert_eq!(&message, b"hello");
             stream.write_all(b"wo").unwrap();
             stream.write_all(b"rld").unwrap();
-            std::thread::sleep(Duration::from_millis(150));
+            // Kept open until the client has seen its read time out: closed
+            // sooner, the read would end instead.
+            let _ = done.recv();
         });
         client.write_all(b"he").unwrap();
         client.write_all(b"llo").unwrap();
@@ -269,6 +289,7 @@ mod tests {
         assert_eq!(&reply, b"world");
         client.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         assert_eq!(client.read(&mut reply).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(finished);
         server.join().unwrap();
         drop(client);
         std::fs::remove_dir_all(folder).unwrap();

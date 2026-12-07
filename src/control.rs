@@ -196,6 +196,15 @@ pub struct Claim {
     listener: UnixListener,
 }
 
+/// Whether a kb listens on `socket`: its number or name is then taken. On
+/// Windows a kb too busy to take another client is still there.
+fn listening(socket: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    return UnixStream::connect(socket).is_ok();
+    #[cfg(windows)]
+    return UnixStream::listening(socket);
+}
+
 /// Take the socket of the kb named `name`, or without one, the lowest
 /// instance number no running kb holds.
 pub fn claim(name: Option<&str>) -> Result<Claim, String> {
@@ -212,7 +221,7 @@ pub fn claim(name: Option<&str>) -> Result<Claim, String> {
     if let Some(name) = name {
         check_name(name)?;
         let socket = named_socket(name)?;
-        if UnixStream::connect(&socket).is_ok() {
+        if listening(&socket) {
             return Err(format!("a kb named {name} is already running; kb ctl -i {name} quit stops it"));
         }
         let (listener, socket) = bind(&socket)?;
@@ -223,7 +232,7 @@ pub fn claim(name: Option<&str>) -> Result<Claim, String> {
     }
     for instance in 1..=MAX_INSTANCES {
         let socket = instance_socket(instance)?;
-        if UnixStream::connect(&socket).is_ok() {
+        if listening(&socket) {
             continue;
         }
         let (listener, socket) = bind(&socket)?;
@@ -391,7 +400,7 @@ fn several_beside(several: &[&Place]) -> String {
 /// order, then the named ones by name.
 pub fn running() -> Vec<String> {
     let mut found: Vec<String> = (1..=MAX_INSTANCES)
-        .filter(|n| instance_socket(*n).is_ok_and(|socket| UnixStream::connect(socket).is_ok()))
+        .filter(|n| instance_socket(*n).is_ok_and(|socket| listening(&socket)))
         .map(|n| n.to_string())
         .collect();
     let mut names: Vec<String> = crate::data_dir()
@@ -404,7 +413,7 @@ pub fn running() -> Vec<String> {
             let file = entry.file_name().into_string().ok()?;
             let name = file.strip_prefix("kb-")?.strip_suffix(".sock")?.to_owned();
             check_name(&name).ok()?;
-            UnixStream::connect(entry.path()).is_ok().then_some(name)
+            listening(&entry.path()).then_some(name)
         })
         .collect();
     names.sort();
