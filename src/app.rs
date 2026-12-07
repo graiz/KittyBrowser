@@ -2000,7 +2000,7 @@ impl App {
                         }
                     }
                     _ => {
-                        let home = crate::platform::home().unwrap_or_default();
+                        let home = crate::platform::home_or_root();
                         let start = self.last_folder.clone().unwrap_or(home);
                         self.picker = Some(Picker::new(question.id, *multiple, accept, &question.url, &start));
                         self.close_help();

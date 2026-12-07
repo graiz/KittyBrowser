@@ -138,7 +138,7 @@ impl Picker {
             drawn: Drawn::default(),
             last_click: None,
         };
-        let home = crate::platform::home().unwrap_or_default();
+        let home = crate::platform::home_or_root();
         if !picker.go(start) {
             picker.go(&home);
         }

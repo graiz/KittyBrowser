@@ -17,6 +17,12 @@ pub fn home() -> Option<PathBuf> {
     }
 }
 
+/// Where the file chooser starts when it knows no better: the home folder,
+/// or without one the root, which is always there to list.
+pub fn home_or_root() -> PathBuf {
+    home().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }))
+}
+
 pub fn file_url(path: &Path) -> Result<String, String> {
     let path = path.canonicalize().map_err(|e| format!("opening {}: {e}", path.display()))?;
     let text = path.to_str().ok_or("the file path isn't valid Unicode")?;
