@@ -86,8 +86,9 @@ terminal's own type so that it wraps where the terminal would, and pictures
 in coloured blocks matched to Chrome's pixels a cell at a time; hovering a
 picture shows its alt text. `KB_FORCE=1` skips the question. To see ASCII
 mode anywhere, choose ASCII mode in the ⋮ menu (under Select element), type
-`about:ascii` in the address field, or start kb with `KB_ASCII=1`. To go
-back, choose Exit ASCII mode in the same place, or type `about:ascii` again.
+`about:ascii` in the address field, start kb with `KB_ASCII=1`, or have an
+agent run `kb ctl ascii on`. To go back, choose Exit ASCII mode in the same
+place, type `about:ascii` again, or run `kb ctl ascii off`.
 `about:ascii-type` switches between the terminal's type and the page's own.
 
 ## Install
@@ -311,7 +312,7 @@ one:
 - **Acting:** click (`--double`, `--at X,Y`), hover, type, select, upload
   (files for a file field, or the chooser a button opens), press, scroll,
   wait, dialog, window (list a page's popups and switch between them),
-  throttle, scheme (dark or light mode).
+  throttle, scheme (dark or light mode), ascii (draw the pane in characters).
 - **Debugging:** console, network, eval, style (`--why` explains which CSS
   rule won), box, listeners, storage, clear-storage (cookies and storage
   for the site, to test a first visit).

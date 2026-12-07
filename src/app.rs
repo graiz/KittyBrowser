@@ -380,6 +380,28 @@ fn choose_support(force: bool, sixel: bool, ask: impl FnOnce() -> Option<Support
     }
 }
 
+/// How `kb ctl ascii MODE` asks the page to be drawn: in characters in a
+/// style, or (None) in pixels. `now` is how it is drawn now, and `graphics`
+/// whether the terminal can draw images at all.
+fn ascii_wanted(mode: &str, now: Option<Style>, graphics: bool) -> Result<Option<Style>, String> {
+    // Sextants only where the terminal draws images: one that can't may
+    // have a font that lacks them (see main's KB_ASCII).
+    let blocks = Style::Blocks { sextants: graphics };
+    match mode {
+        "on" => Ok(Some(now.unwrap_or(blocks))),
+        "blocks" => Ok(Some(match now {
+            Some(style @ Style::Blocks { .. }) => style,
+            _ => blocks,
+        })),
+        "letters" => Ok(Some(Style::Letters)),
+        "off" if !graphics => Err("this terminal can't draw images (neither kitty graphics nor sixel), so the page \
+             stays in characters; ascii blocks or ascii letters change how. see: kb doctor"
+            .to_owned()),
+        "off" => Ok(None),
+        other => Err(format!("ascii takes on, off, blocks or letters, not {other:?}")),
+    }
+}
+
 /// Whether box `over` covers all of `rect`.
 fn covers(over: ui::Rect, rect: ui::Rect) -> bool {
     over.col <= rect.col
@@ -1021,6 +1043,10 @@ fn browse(
                         let _ = request.reply.send(app.set_scheme(request.args["scheme"].as_str().unwrap_or("")));
                         continue;
                     }
+                    if request.command == "ascii" {
+                        let _ = request.reply.send(app.set_ascii(request.args["mode"].as_str().unwrap_or("")));
+                        continue;
+                    }
                     if request.command == "window" {
                         let (answer, event) = crate::devtools::window(&request.args, &mut app.chrome, &app.devtools);
                         let _ = request.reply.send(answer);
@@ -1521,14 +1547,46 @@ impl App {
             self.note("This terminal can't draw images, so pages stay in characters");
             return;
         }
-        self.ascii = match self.ascii.take() {
-            Some(_) => {
-                self.chrome.evaluate_everywhere(crate::term::ascii::PLAIN_TYPE);
-                self.chrome.evaluate_everywhere(crate::term::ascii::SHOW_TEXT);
-                None
+        self.draw_in(match self.ascii {
+            Some(_) => None,
+            None => Some(Style::Blocks { sextants: true }),
+        });
+    }
+
+    /// Carry out `kb ctl ascii`: on, off, blocks or letters, or with no
+    /// mode say how the page is drawn.
+    fn set_ascii(&mut self, mode: &str) -> Result<Output, String> {
+        let now = self.ascii.as_ref().map(AsciiPage::style);
+        if mode.is_empty() {
+            return Ok(Output::Text(self.drawn_as(now).to_owned()));
+        }
+        let wanted = ascii_wanted(mode, now, self.graphics)?;
+        if wanted == now {
+            return Ok(Output::Text(format!("unchanged: {}", self.drawn_as(now))));
+        }
+        self.draw_in(wanted);
+        Ok(Output::Text(self.drawn_as(wanted).to_owned()))
+    }
+
+    /// How the page is drawn in `style`, for kb ctl ascii's answers.
+    fn drawn_as(&self, style: Option<Style>) -> &'static str {
+        match style {
+            Some(Style::Letters) => "the page is drawn in characters: its text as text, the rest in ASCII art",
+            Some(Style::Blocks { .. }) => {
+                "the page is drawn in characters: its text as text, the rest in block characters"
             }
-            None => Some(AsciiPage::new(Style::Blocks { sextants: true })),
-        };
+            None if self.sixel.is_some() => "the page is drawn in pixels, with sixel",
+            None => "the page is drawn in pixels, with kitty graphics",
+        }
+    }
+
+    /// Draw the page in characters in `style`, or with none in pixels again.
+    fn draw_in(&mut self, style: Option<Style>) {
+        if style.is_none() && self.ascii.is_some() {
+            self.chrome.evaluate_everywhere(crate::term::ascii::PLAIN_TYPE);
+            self.chrome.evaluate_everywhere(crate::term::ascii::SHOW_TEXT);
+        }
+        self.ascii = style.map(AsciiPage::new);
         // The logo and the agent's pointer are images, drawn again as
         // needed; the page starts again from a clean screen either way.
         self.splash = None;
@@ -2960,6 +3018,22 @@ mod tests {
         assert_eq!(choose_support(false, true, never), Support { kitty: false, sixel: true });
         assert_eq!(choose_support(false, false, || Some(both)), both);
         assert_eq!(choose_support(false, false, || None), Support { kitty: true, sixel: false });
+    }
+
+    #[test]
+    fn ascii_on_keeps_the_style_and_off_needs_a_terminal_that_draws_images() {
+        let fine = Style::Blocks { sextants: true };
+        let coarse = Style::Blocks { sextants: false };
+        assert_eq!(ascii_wanted("on", None, true), Ok(Some(fine)));
+        assert_eq!(ascii_wanted("on", None, false), Ok(Some(coarse)));
+        assert_eq!(ascii_wanted("on", Some(Style::Letters), true), Ok(Some(Style::Letters)));
+        assert_eq!(ascii_wanted("blocks", Some(Style::Letters), true), Ok(Some(fine)));
+        // KB_ASCII=sextants in a terminal without images keeps its sextants.
+        assert_eq!(ascii_wanted("blocks", Some(fine), false), Ok(Some(fine)));
+        assert_eq!(ascii_wanted("letters", None, true), Ok(Some(Style::Letters)));
+        assert_eq!(ascii_wanted("off", Some(fine), true), Ok(None));
+        assert!(ascii_wanted("off", Some(coarse), false).unwrap_err().contains("can't draw images"));
+        assert!(ascii_wanted("ON", None, true).unwrap_err().contains("on, off, blocks or letters"));
     }
 
     #[test]

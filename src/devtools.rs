@@ -2007,6 +2007,7 @@ impl Devtools {
                     self.park(id, Pending::UploadTo(reply.clone(), selector.to_owned(), files));
                 }
                 "window" => return Err("window is carried out by the app".to_owned()),
+                "ascii" => return Err("ascii is carried out by the app".to_owned()),
                 "press" => {
                     let name = need("key")?;
                     let key = parse_key(name).ok_or(format!(

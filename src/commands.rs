@@ -233,6 +233,12 @@ pub const COMMANDS: &[Command] = &[
         params: &[required("scheme", "dark, light or auto")],
     },
     Command {
+        name: "ascii",
+        effect: Effect::Changes,
+        help: "Draw the page in the pane in characters (ASCII mode) or in pixels again, as the ⋮ menu's ASCII mode does: on, off, blocks (what isn't text in block characters, the closest to the pixels) or letters (in ASCII art). The page's text is printed as text either way. With no mode, says how the page is drawn. Only changes what the user sees: screenshot still takes pixels, and text reads the page. Fails in a headless kb, which has no pane, and turning it off fails in a terminal that can't draw images.",
+        params: &[optional("mode", "on, off, blocks or letters; none to ask")],
+    },
+    Command {
         name: "throttle",
         effect: Effect::Changes,
         help: "Slow the network to test loading states, spinners and timeouts: slow (400 ms round trips, 400 kbit/s), fast (150 ms, 1.6 Mbit/s), offline, or off. Stays until turned off; status shows it.",
@@ -603,7 +609,7 @@ mod tests {
         for name in ["quit", "eval", "click", "type", "press", "select", "upload", "dialog"] {
             assert_eq!(annotations(name)["destructiveHint"], true, "{name}");
         }
-        for name in ["scroll", "hover", "viewport", "throttle", "scheme", "back", "window"] {
+        for name in ["scroll", "hover", "viewport", "throttle", "scheme", "ascii", "back", "window"] {
             assert_eq!(
                 annotations(name),
                 json!({"title": annotations(name)["title"], "readOnlyHint": false, "destructiveHint": false})

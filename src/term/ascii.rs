@@ -142,9 +142,18 @@ macro_rules! icons {
 /// over it, as a link stretched over a whole card to make it clickable,
 /// doesn't hide it.
 ///
-/// A page too big to read within `BUDGET` milliseconds isn't read: what
+/// A page too big to read within `BUDGET` milliseconds isn't read (a tenth
+/// of a second: the window's text alone takes 20 to 60 ms on a long
+/// article or a news site, and each time it isn't read the page turns
+/// from letters to blocks and back): what
 /// was hidden is shown again, the answer says `complex`, and the page is
 /// drawn from its pixels alone, until a try 5 seconds later.
+///
+/// What counts is the text in view, not the page's length: a long article
+/// has ten thousand text nodes and a hundred in view, and measuring each
+/// to find those took the whole budget by itself. So a part of the page
+/// far outside the window is passed over whole, once it is known that
+/// nothing in it is placed elsewhere (see `far`).
 ///
 /// Once read, it hides the page's own text, in the document and each shadow
 /// root, so that frames show what is behind it: the letters are drawn over
@@ -169,7 +178,77 @@ pub const READ_TEXT: &str = concat!(
   const ICON_TEXT = "#,
     icon_text!(),
     r#";
-  const BUDGET = 40, began = performance.now(), W = innerWidth, H = innerHeight;
+  const BUDGET = 100, SCAN = 20, W = innerWidth, H = innerHeight;
+  // What Chrome has yet to do for the page as it is now is done first, its
+  // layout and what a hit test needs: a scroll, and the sheets kb itself
+  // puts on the page and takes off it (this one, the terminal's type),
+  // leave it work for all of the page, which isn't the reading's, and
+  // counted in its budget made a long page too much to read.
+  document.documentElement.getBoundingClientRect();
+  document.elementFromPoint(0, 0);
+  // What the page places itself, out of the flow of its text (fixed,
+  // absolute or sticky): such a box may show in the window though what
+  // it is inside is far from it, a fixed header in a wrapper at the top
+  // of a page scrolled down. Each element is looked at once, all of them
+  // the first time, then only what the page adds or changes the class or
+  // style of, as a watcher says, and all of them again at another width
+  // or with other style sheets: these in at most `SCAN` milliseconds a
+  // time, and until they are done what was known before holds. The shadow
+  // roots are found on the way.
+  const flow = window.__kbFlow
+    || (window.__kbFlow = { out: new Set(), roots: new Set(), queue: null, queued: new WeakSet(), key: '', watched: new WeakSet() });
+  const later = el => {
+    if (flow.queued.has(el)) return;
+    flow.queued.add(el);
+    flow.queue.push(el);
+  };
+  if (!flow.observer) {
+    flow.observer = new MutationObserver(changes => {
+      for (const change of changes) {
+        if (change.type === 'childList') {
+          for (const node of change.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            later(node);
+            for (const el of node.querySelectorAll('*')) later(el);
+          }
+        } else if (change.target.nodeType === 1) {
+          // Its own style places only itself; a class may place what is
+          // inside it too.
+          later(change.target);
+          if (change.attributeName !== 'style') for (const el of change.target.querySelectorAll('*')) later(el);
+        }
+      }
+    });
+  }
+  const watch = root => {
+    if (flow.watched.has(root)) return;
+    flow.watched.add(root);
+    flow.observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
+  };
+  const first = !flow.queue, key = `${W}x${H} ${document.styleSheets.length}`;
+  if (first) flow.queue = [];
+  if (flow.key !== key) {
+    flow.key = key;
+    watch(document);
+    for (const el of document.querySelectorAll('*')) later(el);
+  }
+  const scanFrom = performance.now();
+  let scanned = 0;
+  while (scanned < flow.queue.length) {
+    if (!first && scanned % 64 === 63 && performance.now() - scanFrom > SCAN) break;
+    const el = flow.queue[scanned++];
+    flow.queued.delete(el);
+    if (!el.isConnected) continue;
+    if (/^(fixed|absolute|sticky)$/.test(getComputedStyle(el).position)) flow.out.add(el);
+    else flow.out.delete(el);
+    if (el.shadowRoot && !flow.roots.has(el.shadowRoot)) {
+      flow.roots.add(el.shadowRoot);
+      watch(el.shadowRoot);
+      for (const inside of el.shadowRoot.querySelectorAll('*')) later(inside);
+    }
+  }
+  flow.queue.splice(0, scanned);
+  const began = performance.now();
   if (window.__kbTooMuch && began - window.__kbTooMuch < 5000) return JSON.stringify({ w: W, h: H, complex: true });
   if (!window.__kbHideText) {
     window.__kbHideText = new CSSStyleSheet();
@@ -192,6 +271,23 @@ pub const READ_TEXT: &str = concat!(
   const SPACE = /[ \t\n\r\f]/;
   const range = document.createRange(), fixedness = new Map();
   const parent = el => el.parentElement || (el.parentNode && el.parentNode.host) || null;
+  // Whether an element and all inside it are far outside the window, to
+  // be passed over without a look at its text: its box is more than a
+  // window away, what overflows it (a float it doesn't clear, a box placed
+  // in it) reaches no further than that, and nothing inside it is placed
+  // by something outside it, which is every box around one out of the
+  // flow. A box with no size says nothing of what is in it.
+  const holds = new Set();
+  for (const el of flow.out) {
+    if (!el.isConnected) { flow.out.delete(el); continue; }
+    for (let up = parent(el); up && !holds.has(up); up = parent(up)) holds.add(up);
+  }
+  const far = el => {
+    if (holds.has(el)) return false;
+    const r = el.getBoundingClientRect();
+    return (r.width > 0 || r.height > 0) && (r.bottom < -H || r.top > 2 * H || r.right < -W || r.left > 2 * W)
+      && el.scrollHeight <= r.height + H && el.scrollWidth <= r.width + W;
+  };
   // Whether text stays put in the window as the page scrolls: in a fixed
   // box, or a sticky one that is stuck to the window, which is where its
   // own top (or bottom) says; a sticky box not stuck yet scrolls with the
@@ -270,10 +366,41 @@ pub const READ_TEXT: &str = concat!(
   // Only the page's own text: which of two floating boxes is on top
   // isn't known, nor need be, as the hit test tells.
   const covered = (el, x, y) => !floats(el) && covers.some(c => x >= c.l && x < c.r && y >= c.t && y < c.b);
+  // A computed colour as red, green and blue from 0 to 255, then its
+  // alpha from 0 to 1 if it has one. Chrome gives `rgb(…)` or `rgba(…)`
+  // for most, whose numbers are these; but what `color-mix()` makes, and
+  // a colour set as `oklch()`, `lab()` or `color()`, comes in that form
+  // (`color(srgb 0.72 0.71 0.68)`), whose numbers are not: read as red,
+  // green and blue they made light text black. Chrome itself turns those
+  // into sRGB, by painting one pixel on a canvas.
+  const shades = new Map();
+  const rgbaOf = css => {
+    if (!shades.has(css)) {
+      let rgba = [];
+      if (/^rgba?\(/.test(css)) rgba = (css.match(/[\d.]+/g) || []).map(Number);
+      else {
+        try {
+          const ink = window.__kbInk || (window.__kbInk = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true }));
+          ink.clearRect(0, 0, 1, 1);
+          // A colour the canvas doesn't know leaves it the one before,
+          // which it writes this way; those here it writes as given.
+          ink.fillStyle = '#000';
+          ink.fillStyle = css;
+          if (ink.fillStyle !== '#000000') {
+            ink.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ink.getImageData(0, 0, 1, 1).data;
+            rgba = [r, g, b, a / 255];
+          }
+        } catch (e) {}
+      }
+      shades.set(css, rgba);
+    }
+    return shades.get(css);
+  };
   const painted = el => {
     if (/^(img|video|canvas|iframe|svg|picture|object|embed)$/.test(el.localName)) return true;
     const style = getComputedStyle(el);
-    const alpha = (style.backgroundColor.match(/[\d.]+/g) || []).map(Number)[3];
+    const alpha = rgbaOf(style.backgroundColor)[3];
     return style.backgroundImage !== 'none' || alpha === undefined || alpha > 0;
   };
   // Whether the text in `el`, at x, y, is the first thing painted there.
@@ -305,7 +432,7 @@ pub const READ_TEXT: &str = concat!(
       el.style.setProperty('-webkit-text-fill-color', 'currentcolor', 'important');
       return;
     }
-    const rgba = (style.color.match(/[\d.]+/g) || []).map(Number);
+    const rgba = rgbaOf(style.color);
     if (style.visibility !== 'visible' || rgba.length < 3 || (rgba.length > 3 && rgba[3] < 0.5)) return;
     // Text kept for screen readers alone: squeezed into a pixel and
     // clipped, or see-through.
@@ -484,7 +611,8 @@ pub const READ_TEXT: &str = concat!(
   const texts = [];
   const walk = root => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    for (let node; (node = walker.nextNode()); ) {
+    for (let node = walker.nextNode(); node; ) {
+      let next = null;
       if (node.nodeType === Node.TEXT_NODE) {
         if (node.parentElement && /\S/.test(node.data)) {
           range.selectNodeContents(node);
@@ -498,8 +626,13 @@ pub const READ_TEXT: &str = concat!(
             if (floats(node.parentElement)) cover(node.parentElement);
           }
         }
+      } else if (far(node)) {
+        // On from what follows it, or follows what it is in.
+        while (!(next = walker.nextSibling()) && walker.parentNode());
+        if (!next) break;
       } else if (node.shadowRoot) { roots.push(node.shadowRoot); walk(node.shadowRoot); }
       if (performance.now() - began > BUDGET) throw 'complex';
+      node = next || walker.nextNode();
     }
   };
   try {
@@ -521,8 +654,10 @@ pub const READ_TEXT: &str = concat!(
     window.__kbHidden.clear();
     return JSON.stringify({ w: W, h: H, complex: true });
   }
-  for (const root of roots) {
-    if (window.__kbHidden.has(root)) continue;
+  // The shadow roots in what was passed over have their text hidden too,
+  // as they would were all of the page walked.
+  for (const root of [...roots, ...flow.roots]) {
+    if (window.__kbHidden.has(root) || (root.host && !root.host.isConnected)) continue;
     window.__kbHidden.add(root);
     root.adoptedStyleSheets = [...root.adoptedStyleSheets, window.__kbHideText];
   }
@@ -540,10 +675,13 @@ pub const SHOW_TEXT: &str = r#"(() => {
     if (was) el.style.setProperty('-webkit-text-fill-color', was, priority);
     else el.style.removeProperty('-webkit-text-fill-color');
   }
+  if (window.__kbFlow) window.__kbFlow.observer.disconnect();
+  delete window.__kbFlow;
   delete window.__kbFilled;
   delete window.__kbHideText;
   delete window.__kbHidden;
   delete window.__kbTooMuch;
+  delete window.__kbInk;
 })()"#;
 
 /// Experimental: sets the page's type in a monospace face, a letter one
@@ -1003,6 +1141,7 @@ impl Text {
 }
 
 pub struct AsciiPage {
+    style: Style,
     glyphs: Vec<Glyph>,
     /// Colours as `38;2;r;g;b`, or the nearest of the 256 (`38;5;n`).
     truecolor: bool,
@@ -1033,6 +1172,7 @@ impl AsciiPage {
             }
         };
         AsciiPage {
+            style,
             glyphs,
             truecolor: std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit")),
             text: None,
@@ -1044,6 +1184,11 @@ impl AsciiPage {
             last: None,
             sums: Vec::new(),
         }
+    }
+
+    /// How what isn't text is drawn.
+    pub fn style(&self) -> Style {
+        self.style
     }
 
     /// The screen was wiped: the next draw sends every cell.

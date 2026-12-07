@@ -206,6 +206,12 @@ fn browse(options: Options, profile: &std::path::Path, claim: control::Claim) ->
                             .send(Err("a headless kb has no pane for the user to point in; pick needs a kb in a pane"
                                 .to_owned()));
                     }
+                    "ascii" => {
+                        let _ =
+                            request.reply.send(Err("a headless kb has no pane to draw the page in, in characters \
+                             or pixels; ascii needs a kb in a pane. To read the page as text, use kb ctl text"
+                                .to_owned()));
+                    }
                     "window" => {
                         let (answer, event) = crate::devtools::window(&request.args, &mut chrome, &devtools);
                         let _ = request.reply.send(answer);
