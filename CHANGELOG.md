@@ -6,6 +6,8 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-07
+
 - Installing is one command on every OS: the install script on macOS and
   Linux, and on Windows a new PowerShell script (`irm
   https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 |
