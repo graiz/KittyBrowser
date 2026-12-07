@@ -21,11 +21,13 @@ jobs:
     strategy:
       matrix:
         include:
-          # Both Macs on one runner, Intel built across from ARM: macOS
-          # runners are the ones a release waits longest for.
+          # Both Macs built on Linux, with Zig's linker (cargo-zigbuild):
+          # kb needs only libSystem, which Zig carries, and GitHub's macOS
+          # runners can keep a release waiting for many minutes.
           - name: macos
             targets: aarch64-apple-darwin x86_64-apple-darwin
-            os: macos-latest
+            os: ubuntu-latest
+            zig: true
           # The oldest runners, so the binaries need only an older glibc and
           # run on more distributions.
           - name: linux-x86_64
@@ -46,13 +48,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup target add ${{ matrix.targets }}
         shell: bash
+      - name: Zig, to link the Macs
+        if: matrix.zig
+        run: pip install cargo-zigbuild==0.24.1 ziglang==0.17.1
       # No build cache: a release is built from nothing, so a cache written
       # by another workflow can't end up in it.
       - name: Build and package
         if: runner.os != 'Windows'
         run: |
+          build=build
+          if [ "${{ matrix.zig }}" = true ]; then build=zigbuild; fi
           for target in ${{ matrix.targets }}; do
-            cargo build --release --locked --target "$target"
+            cargo $build --release --locked --target "$target"
             name="kb-$target"
             mkdir "$name"
             cp "target/$target/release/kb" README.md LICENSE "$name"/
