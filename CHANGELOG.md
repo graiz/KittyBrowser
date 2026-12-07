@@ -6,6 +6,15 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- kb runs natively on Windows (#34, by Ranch Hand Robotics): in Windows
+  Terminal, which draws pages in sixel, with Edge, Chrome, Chromium or
+  Brave. Its data is in `%LOCALAPPDATA%\KittyBrowser` behind an owner-only
+  ACL, and `kb ctl`, `kb list` and `kb mcp` reach it through a named pipe
+  only the user can open. Releases have a zip for Windows on Intel and ARM,
+  and `cargo install kittybrowser` builds it.
+- `kb ctl screenshot --out -` writes the PNG to the output, on every OS.
+- A smoke test (`KB_SMOKE=1 cargo test --test smoke`) drives a headless kb
+  with a real browser; CI runs it on macOS, Linux and Windows.
 - `kb bench` no longer has its two JPEG modes (`jpeg 100` and `jpeg 90`,
   pixels by file). kb only ever asks Chrome for PNG frames, so it no longer
   decodes JPEG, and depends on one fewer crate (`zune-jpeg`).
