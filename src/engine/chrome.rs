@@ -655,7 +655,7 @@ impl Chrome {
             attached.map_err(|error| match stalled.load(Ordering::SeqCst) {
                 true => format!(
                     "Chrome didn't answer within {} s of starting, so kb stopped it. On macOS it can be waiting \
-                     for the keychain, as when HOME isn't the user's own; see Troubleshooting in kb's README",
+                     for the keychain, as when HOME isn't the user's own; see docs/TROUBLESHOOTING.md in kb's repository",
                     STARTUP.as_secs()
                 ),
                 false => error,

@@ -11,194 +11,83 @@
 
 # KittyBrowser (`kb`)
 
-A real web browser in a terminal pane. kb drives headless Chrome and draws
-each page as pixels with the
-[kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
-or with sixel where the terminal has that instead, so you see the actual
-layout, fonts and images, not a text approximation, and you can click,
-scroll, type, find, zoom and copy in it.
+**A real web browser in your terminal, so you and your coding agent can look
+at the same page.**
 
 <p align="center">
   <img src="assets/demo.gif" alt="In Ghostty, typing kb https://news.ycombinator.com/ opens Hacker News in the pane; splitting the window opens the kittybrowser GitHub page and a Wikipedia article beside it" width="800">
 </p>
 
-It is built for working beside a coding agent. The agent opens kb in the pane
-next to its own, and you both look at the same page while it loads your dev
-server, checks for console errors, clicks through a flow, tries a phone
-width, or reads documentation, all through `kb ctl`.
-
-```sh
-kb http://localhost:3000        # open a page in this pane
-kb ctl check                    # from another pane: is the page healthy?
-kb skill install                # teach Claude Code (or any agent with skills) to use it
-```
-
-**Status:** early but usable, version 0.3. Used daily on macOS in Rex and
-Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
-work in kitty, and it builds on Linux, but those haven't been tested yet. On
-Windows it runs natively in Windows Terminal, which is new ([Windows](#windows)).
-Reports are welcome, and if kb is useful to you, a star helps other people
-find it.
-
-## Quick start
-
-With Chrome installed:
-
-```sh
-brew install graiz/tap/kittybrowser
-kb doctor                  # checks your terminal and Chrome, and says what to fix
-kb news.ycombinator.com
-```
-
-Ctrl+/ shows the keys, Ctrl+Q quits (or Quit browser in the ⋮ menu at the right of the bar, which asks first).
-A window a page opens, such as a sign-in popup, is shown over the page;
-‹ › in the bar switch between open windows, and ✕ beside them (or Ctrl+W) closes the one shown.
-Downloads go where Chrome puts them, usually `~/Downloads`, and the bar
-shows how far one has come while it runs.
-
-Without Homebrew, see [Install](#install) for the install script and
-`cargo install`.
-
-## Requirements
-
-- **A terminal with the kitty graphics protocol:**
-  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty)
-  or [Rex](https://www.superlogical.com). Where a terminal draws sixel
-  instead (Windows Terminal, foot, xterm, mlterm), kb draws pages in sixel:
-  whole each frame, so slower, but still in pixels. In
-  [WezTerm](https://wezterm.org), which has both, kb uses sixel, because
-  WezTerm draws kitty images laid over each other wrong and slows down until
-  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. kb knows
-  WezTerm by `TERM_PROGRAM`, which ssh doesn't pass on: over ssh, start kb
-  with `KB_SIXEL=1` (and `KB_FORCE`, which means kitty graphics, isn't for
-  WezTerm). Inside
-  tmux, kb draws in sixel when the terminal has it and tmux passes it on.
-  Terminal.app, screen and Zellij get pages in characters (below).
-- **Chrome, Chromium, Edge or Brave**, installed where kb can find it, or
-  named with `KB_CHROME`.
-- **Rust** (stable, from [rustup](https://rustup.rs)) only to build it from
-  source; Homebrew and the install script use a prebuilt kb.
-
-`kb doctor` checks the first two. kb itself asks the terminal when it starts,
-and if it draws neither kitty graphics nor sixel, says why and offers to draw pages in
-characters instead (ASCII mode): the page's text as text, set in the
-terminal's own type so that it wraps where the terminal would, and pictures
-in coloured blocks matched to Chrome's pixels a cell at a time; hovering a
-picture shows its alt text. `KB_FORCE=1` skips the question. To see ASCII
-mode anywhere, choose ASCII mode in the ⋮ menu (under Select element), type
-`about:ascii` in the address field, start kb with `KB_ASCII=1`, or have an
-agent run `kb ctl ascii on`. To go back, choose Exit ASCII mode in the same
-place, type `about:ascii` again, or run `kb ctl ascii off`.
-`about:ascii-type` switches between the terminal's type and the page's own.
+- **Real pages, not a text version.** kb runs Chrome and draws each page in
+  your terminal: the actual layout, fonts and images. Click, scroll, type
+  and search as in any browser.
+- **Your agent works in it while you watch.** It opens your dev server,
+  clicks through a flow, checks for errors, tries a phone width, or reads
+  documentation, in a pane right beside its own.
+- **Your sign-ins stay.** kb keeps its own profile, so you sign in to a site
+  once, and you can take over with the mouse at any time.
 
 ## Install
 
-Each release has a prebuilt kb for macOS and Linux, on Apple Silicon, ARM
-and Intel, and from the next release on, for Windows too (see
-[Windows](#windows)). Install it whichever way suits you:
+You need Chrome, Edge, Brave or Chromium, and a terminal that can show
+pictures. **Ghostty, kitty or Rex** are fastest; **WezTerm and Windows
+Terminal** (1.22 or later) work too, a little slower. Terminal.app and some
+others show pages as text instead, and `kb doctor` tells you which you have
+([more on terminals](docs/USING.md#terminals)). You don't need the kitty
+terminal, despite the name.
+
+**macOS and Linux:**
 
 ```sh
-brew install graiz/tap/kittybrowser     # Homebrew, on macOS or Linux
-
 curl -fsSL https://raw.githubusercontent.com/graiz/kittybrowser/main/install.sh | sh
-
-cargo install kittybrowser              # builds from crates.io; needs Rust
 ```
 
-The install script puts kb in `~/.local/bin` (`KB_INSTALL_DIR` to put it
-elsewhere). Where there is no prebuilt kb, such as a Linux that uses musl,
-it builds with cargo instead, so it needs Rust there.
+This downloads a prebuilt kb to `~/.local/bin`; it doesn't need sudo.
 
-### macOS
-
-```sh
-brew install --cask google-chrome       # if you don't have Chrome
-brew install graiz/tap/kittybrowser
-kb https://example.com
-```
-
-On a non-retina display, start it with `kb --scale 1`.
-
-### Linux
-
-Install Chrome or Chromium from your distribution or google.com/chrome, then
-kb with any of the ways above, and:
-
-```sh
-kb --scale 2 https://example.com    # --scale 2 on a HiDPI screen; the default is 1
-```
-
-kb looks for `google-chrome`, `google-chrome-stable`, `chromium`,
-`chromium-browser`, `microsoft-edge` and `brave-browser` on your `PATH`; set
-`KB_CHROME=/path/to/browser` for anything else. Linux builds cleanly but is
-untested, so please open an issue with what you find.
-
-### From source
-
-The latest code on main, not yet released:
-
-```sh
-cargo install --git https://github.com/graiz/kittybrowser
-```
-
-Or from a clone:
-
-```sh
-git clone https://github.com/graiz/kittybrowser
-cd kittybrowser
-cargo install --path .
-```
-
-### Windows
-
-kb runs natively on Windows 11, without WSL: in
-[Windows Terminal](https://aka.ms/terminal) (1.22 or later, which draws
-sixel), with Edge, Chrome, Chromium or Brave. Support is new: CI builds and
-tests it, and drives a headless kb with a real browser, but it hasn't had
-the daily use the Mac has. Reports are welcome.
-
-From the next release on, download the zip for your machine
-(`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` for ARM), and put
-the `kb.exe` in it on your PATH. Or build it from a clone, with Rust's MSVC toolchain and the Visual
-Studio C++ build tools (`cargo install kittybrowser` once it is released):
+**Windows** (in PowerShell):
 
 ```powershell
-cargo install --path .
-kb doctor
-kb https://example.com
+irm https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 | iex
 ```
 
-The install script and Homebrew are for macOS and Linux. Set `KB_CHROME` to
-the browser's path if kb doesn't find it.
+This downloads a prebuilt kb to `%LOCALAPPDATA%\Programs\kb` and adds it
+to your PATH; it doesn't need admin rights.
 
-kb keeps its profiles and settings in `%LOCALAPPDATA%\KittyBrowser`, which
-only you can open (an owner-only ACL), and `kb ctl`, `kb list` and `kb mcp`
-reach a kb through a named pipe that only you can open and nothing on the
-network can. Screenshots without `--out` go in a `screenshots` folder there;
-`--out -` writes the PNG to the output. Copying goes through the terminal
-(OSC 52), as elsewhere. View source opens Notepad unless `VISUAL` or
-`EDITOR` names another editor. Windows Terminal keeps some keys for itself
-(Ctrl+Tab, Ctrl+Shift+C); change its bindings, or kb's in
-`%LOCALAPPDATA%\KittyBrowser\keys`.
+Then check your setup and open a page:
 
-### Updating
+```sh
+kb doctor                 # checks your terminal and browser, and says what to fix
+kb news.ycombinator.com
+```
 
-Update the way you installed: `brew upgrade kittybrowser`, the install
-script again, or `cargo install kittybrowser` again (add `--force` if it says
-kb is already installed). To hear about new versions, watch the repository
-on GitHub for releases; the [CHANGELOG](CHANGELOG.md) says what changed. If
-you use the agent skill, run `kb skill install` afterwards so it matches the
-new version.
+To update, run the install command again.
 
-### Uninstalling
+<details>
+<summary>Other ways to install, and uninstalling</summary>
+
+**Homebrew** (macOS and Linux): `brew install graiz/tap/kittybrowser`, and
+`brew upgrade kittybrowser` to update.
+
+**Cargo**, which needs [Rust](https://rustup.rs): `cargo install
+kittybrowser` for the latest release, or `cargo install --git
+https://github.com/graiz/kittybrowser` for the latest code. On Windows this
+also needs the Visual Studio C++ build tools.
+
+**Somewhere else:** set `KB_INSTALL_DIR` before running the install script.
+
+**Uninstalling:**
 
 ```sh
 kb skill remove                 # if you installed the agent skill
 kb mcp off                      # if you turned on the MCP server
-brew uninstall kittybrowser     # or cargo uninstall kittybrowser,
-                                # or rm ~/.local/bin/kb from the install script
+rm ~/.local/bin/kb              # or brew uninstall kittybrowser, or cargo uninstall kittybrowser
 rm -rf ~/.kittybrowser          # history, profiles and cookies
 ```
+
+On Windows, delete `%LOCALAPPDATA%\Programs\kb` and
+`%LOCALAPPDATA%\KittyBrowser`.
+
+</details>
 
 ## Using kb
 
@@ -209,228 +98,77 @@ kb rust traits         # anything that isn't an address is a web search
 kb ./page.html         # a local file
 ```
 
-The top row holds back, forward and reload buttons and the address field; the
-page fills the rest of the pane. The mouse works on both: click the buttons,
-click the address to edit it, and click, drag and scroll the page.
+The mouse works as you'd expect. A few keys to start with:
 
 | Key | Does |
 | --- | --- |
-| Cmd+L or Ctrl+L | Edit the address (it starts selected, so typing replaces it) |
-| Enter / Esc | Go to the address / cancel the edit |
-| Right, End | Accept the suggested completion (Backspace rejects it) |
-| Cmd+F or Ctrl+F | Find on the page. Enter and Shift+Enter (or Cmd+G, Shift+Cmd+G) go to the next and previous match; Esc closes |
-| Ctrl+[ and Ctrl+], or Alt+Left and Alt+Right | Back, forward |
-| Cmd+R or Ctrl+R | Reload |
-| Cmd+C or Ctrl+C | Copy the selection (or the address while editing it) to the system clipboard |
-| Ctrl+Shift+C or Cmd+Shift+C | Inspect: hover to outline elements, click one for its selector, size and styles |
-| Alt+F or Alt+E, or ⋮ in the bar | The menu: Find in page; Close window, when there's one to close; Zoom (− and + step it with the menu left open, the percentage resets it; Left, Right and Enter on the row); Select element (inspect), View source (the page's HTML in `$EDITOR`), Network performance (the slowest requests and load times), Developer tools (with `--devtools`); Keyboard shortcuts, Quit browser |
-| F12, Ctrl+Shift+I or Cmd+Alt+I | Open Chrome DevTools for the page (start kb with `--devtools`) |
-| Ctrl+= and Ctrl+- | Zoom in and out; the zoom shows at the right of the bar |
-| Ctrl+0 | Zoom to 100%, or out until a page too wide for the pane fits |
-| Ctrl+/ | Help: the keys, and the page, zoom, viewport and pane sizes |
-| Ctrl+Tab, Ctrl+PageDown | Next window: a popup or a new tab a page opened (‹ › in the bar) |
-| Ctrl+Shift+Tab, Ctrl+PageUp | Previous window |
-| Ctrl+W | Close the window shown (✕ beside ‹ › in the bar); on the last one, ask to quit |
-| Ctrl+Q | Quit (Quit browser in the ⋮ menu asks first) |
+| Ctrl+L | Type an address |
+| Ctrl+F | Find on the page |
+| Ctrl+/ | Show all the keys |
+| Ctrl+Q | Quit |
 
-Every other key goes to the page. The mouse's back and forward buttons go
-back and forward. `kb keys` lists the bindings; change them in
-`~/.kittybrowser/keys`, one per line (`ctrl+shift+i devtools`, or
-`alt+left none` to let the page have a key), and running kbs pick up the
-change at once.
+Everything else, from zooming and popups to key bindings, is in
+[Using kb](docs/USING.md).
 
-- **Command keys** need a terminal with the kitty keyboard protocol that
-  doesn't keep them for itself. In Rex, Cmd+F, Cmd+G and Cmd+R are Rex's own,
-  so use Ctrl+F, Ctrl+G and Ctrl+R there. Ctrl+[ and Ctrl+] also need the
-  protocol.
-- **Address completion** comes from pages you have visited, kept in
-  `~/.kittybrowser/history`. Nothing you type is sent to a suggestion
-  service.
-- **Cookies and logins** are kept in `~/.kittybrowser/profile`, separate from
-  your everyday Chrome.
-- **Several kbs** can run at once, one per pane, and `kb list` numbers them.
-  Chrome won't share a profile, so the second and later ones have their own
-  cookies (`profile-2`, ...); history is shared.
-- **A named kb**, `kb --name work`, answers to `kb ctl -i work` and always
-  keeps its cookies in `~/.kittybrowser/profiles/work`, however many other
-  kbs are running: sign in there once and it stays signed in.
-- **Copying** goes through the terminal (OSC 52), so it reaches your
-  clipboard even over SSH. It catches what pages copy themselves, such as a
-  code block's copy button.
-- **Colours:** the bar takes the terminal's colours, and pages are told you
-  prefer dark mode when the terminal's background is dark. `--dark` or
-  `--light` overrides that.
-- **The mouse pointer** changes over links, text and controls, in terminals
-  that support it (kitty, Ghostty).
-- **Zoom** reflows the page as in a desktop browser. Zoomed in, text is a
-  little soft, because Chrome renders at 100% and the image is enlarged.
+## Use it with Claude Code (or another agent)
 
-## For coding agents
+1. **Install the skill**, which teaches Claude Code (or any agent that reads
+   skills) how to use kb:
+
+   ```sh
+   kb skill install
+   ```
+
+2. **Ask for what you want to see**, in a new Claude Code session:
+
+   > Open localhost:3000 in kb and check the sign-up form works on a phone.
+
+3. **Watch it work.** The agent opens kb in a pane beside its own and
+   drives it there; while it does, kb's address field turns orange. In
+   terminals that let programs split panes (kitty, WezTerm, and
+   [Rex](https://www.superlogical.com)) the agent opens the pane itself. In
+   others, such as Ghostty and Windows Terminal, split a pane yourself and
+   run `kb` there first; the agent finds it.
+
+Scripts and other agents can drive kb too, with commands like these:
 
 ```sh
-kb skill install    # installs the skill to ~/.claude/skills/kb
-```
-
-The skill teaches an agent (Claude Code, or any agent that reads skills) to
-open kb in a pane beside its own, find which kb is its own, and work in it
-while you watch. Its text is [`skill/SKILL.md`](skill/SKILL.md); `kb skill
-show` prints it.
-
-While an agent sends kb commands, the address field turns orange, and it
-goes back 10 seconds after the last one.
-
-Any program can drive a running kb with `kb ctl`:
-
-```sh
-kb ctl open http://localhost:3000    # waits for the load, reports errors
-kb ctl check                         # exit 1 on console errors, failed requests or an error page
-kb ctl click 'text=Save'             # reports the errors, dialogs and downloads it causes
+kb ctl open http://localhost:3000    # waits for the page, reports errors
+kb ctl check                         # fails on console errors or failed requests
+kb ctl click 'text=Save'
 kb ctl screenshot --out page.png
-kb ctl viewport 375x800              # a phone width; viewport reset to undo
-kb ctl outline                       # read a page: headings, then...
-kb ctl text --section Installation   # ...just one section
 ```
 
-With nobody watching (a script, CI, or an agent whose pane the user
-closed), `kb --headless URL` runs the same browser in the background
-without a pane and prints its id; `kb ctl -i ID quit` stops it, and it
-stops by itself after ten minutes without a command.
+For agents that use MCP rather than skills, such as Cursor or Codex, turn on
+kb's MCP server with `kb mcp on`; it prints how to register it.
+[kb for agents and scripts](docs/AGENT-GUIDE.md) covers every command,
+running kb without a pane, and the MCP server.
 
-For a browser that runs unattended, as a service or for a scheduled agent,
-give it a name: `kb --headless --name bot URL` keeps its own profile, so a
-site signed in to once stays signed in, and never touches your own kbs.
-`KB_HEADLESS_IDLE=0` keeps it running until `kb ctl -i bot quit`. To sign
-in by hand first, run `kb --name bot` in a pane, sign in, and quit it.
-
-`kb ctl --help` lists every command and `kb ctl <command> --help` describes
-one:
-
-- **Navigating:** open, reload, back, forward, status, check, viewport, quit.
-- **Reading:** outline, text (the main content, an element, or
-  `--section HEADING`), find, links, tables, images, html, screenshot
-  (`--size small|normal|sharp|WIDTH`).
-- **Acting:** click (`--double`, `--at X,Y`), hover, type, select, upload
-  (files for a file field, or the chooser a button opens), press, scroll,
-  wait, dialog, window (list a page's popups and switch between them),
-  throttle, scheme (dark or light mode), ascii (draw the pane in characters).
-- **Debugging:** console, network, eval, style (`--why` explains which CSS
-  rule won), box, listeners, storage, clear-storage (cookies and storage
-  for the site, to test a first visit).
-- **Asking the user:** pick (the user clicks an element in the pane, and
-  the agent gets its selector).
-
-Selectors are CSS (reaching into shadow DOM, and with `iframe >>> sel`
-into a frame from the same site), `text=Some words`, `@N` from
-`kb ctl links`, or `:focus`. With several kbs running, pick one with
-`kb ctl -i N` (its number in `kb list`), `-i ID` (its id, such as `3-a7f2`,
-which unlike the number isn't reused by a kb started later), or `-i NAME`.
-Without one, `kb ctl` and the MCP server go to the kb in the caller's Rex
-session, if there is one (several is an error), else the lowest-numbered.
-
-The same commands are available as an MCP server, which is off until you turn
-it on: `kb mcp on` (it prints how to register it with Claude Code), `kb mcp
-off`, `kb mcp status`. `kb mcp serve -i NAME` drives only the kb with that
-name, so an agent given it can't reach the kbs in your panes. Add
-`--read-only` to offer only the tools that read (status, text, screenshot,
-storage and the like) and refuse the rest, or `--tools open,text,screenshot`
-to offer only those; `--read-only` wins over `--tools`. Each tool tells the
-client whether it only reads or can destroy something (`click`, `type`,
-`eval`, `clear-storage`, `quit`), so a client can ask before those.
-
-**Security:** kb listens on a socket in `~/.kittybrowser` that only your user
-can open. Anything running as you can use that socket to run JavaScript in
-pages you are logged in to in kb. Such a program could already read your
-files, but it's worth knowing before you turn on the MCP server. The folder
-and its profiles are yours alone, as are the screenshots and frames kb
-leaves in the temporary directory. `upload` sends files
-from your computer to the page, so an agent driving kb can send any file
-you can read, except ones that look like keys, passwords or sign-ins
-(`~/.ssh`, `~/.aws`, `.env` files, private keys, browser cookies): those
-only you can send, by choosing them in the page's file chooser, which agents
-can't see or drive. See
+**Security:** anything running as you can drive kb, including pages you're
+signed in to. An agent can upload files to a page, but not ones that look
+like keys or passwords (`~/.ssh`, `.env` files and the like): only you can
+pick those. See [Security](docs/AGENT-GUIDE.md#security) and
 [SECURITY.md](.github/SECURITY.md).
 
-## Configuration
+## Status
 
-| Setting | Does |
-| --- | --- |
-| `--scale N` | Device pixels per CSS pixel: 2 by default on macOS, 1 elsewhere |
-| `--dark`, `--light` | The colour scheme pages are told you prefer; by default, the terminal's |
-| `--name NAME` | Answer to `kb ctl -i NAME` and keep a profile of its own, `~/.kittybrowser/profiles/NAME` |
-| `--devtools` | Serve Chrome DevTools on a port of 127.0.0.1, for F12 (any program on this machine can then reach the browser) |
-| `~/.kittybrowser/keys` | Key bindings; `kb keys` shows the format and what's bound |
-| `KB_CHROME` | The browser to run, if kb doesn't find one |
-| `KB_CHROME_ARGS` | Extra flags for Chrome, separated by spaces |
-| `KB_EXTENSIONS=1` | Let the browser load extensions; by default kb turns them off, including ones synced to a signed-in profile, and ones named with `--load-extension` in `KB_CHROME_ARGS` |
-| `KB_TRANSFER=pty` | Always send frames through the terminal, never by file |
-| `KB_TRANSFER=png` | Through the terminal, and each frame whole as a PNG: for a terminal that shows kb's page broken over ssh |
-| `KB_FORCE` | Start without asking the terminal whether it draws kitty graphics |
-| `KB_SIXEL` | Draw pages in sixel, as in a terminal without kitty graphics, without asking the terminal |
-| `KB_ASCII` | Draw pages in characters, as in a terminal without kitty graphics: the page's text as text, the rest in blocks; `KB_ASCII=letters` draws the rest in ASCII art, and `KB_ASCII=sextants` adds the finer 2 by 3 blocks where kb would leave them out |
-| `KB_ASCII_TYPE=off` | In ASCII mode, keep the page's own type instead of setting it in the terminal's |
-| `KB_HEADLESS_IDLE` | Seconds a headless kb (`kb --headless`) waits for a command before quitting by itself; default 600, and 0 for never |
-| `KB_LOG` | A file to append diagnostics to (sizes, frames, clicks) |
+Early but usable. Used daily on macOS; Linux and Windows support is newer,
+so please [open an issue](https://github.com/graiz/kittybrowser/issues) with
+what you find. If kb is useful to you, a star helps other people find it.
 
-## Troubleshooting
+## Help and documentation
 
-Start with `kb doctor`: it checks the terminal, tmux and Zellij, Chrome and
-kb's data folder, and prints what to fix.
+Run `kb doctor` first: it checks your terminal, browser and setup, and says
+what to fix.
 
-- **Over ssh:** kb works, drawing through the terminal and sending only
-  what moved or changed: a scroll step is a few KB. OpenSSH 10 and later
-  hold back what you type for up to 20 ms to hide your typing rhythm; for a
-  host you trust, `ObscureKeystrokeTiming no` in its `~/.ssh/config` block
-  makes typing into kb quicker.
-- **"no Chrome, Chromium, Edge or Brave found":** install one, or set
-  `KB_CHROME`.
-- **"supports neither":** kb asks the terminal when it starts, and where it
-  draws neither kitty graphics nor sixel, as in Terminal or inside screen
-  or Zellij, offers to draw pages in characters. For pixels, run it in
-  Ghostty, kitty, WezTerm or Rex.
-- **Pages are slow to draw:** the terminal draws sixel but not kitty
-  graphics, so each frame goes whole (`kb doctor` says which). A terminal
-  with kitty graphics sends only what changed.
-- **In WezTerm, icons or menus look broken:** that is kitty graphics mode,
-  which WezTerm doesn't fully support. Choose Exit kitty graphics mode in
-  the ⋮ menu to go back to sixel.
-- **Inside tmux, the page looks zoomed in and soft:** tmux made the pane
-  before it learned the terminal's cell size, and scales kb's images up to
-  fit. Open a new tmux window or pane and start kb there.
-- **Nothing is drawn, or escape codes appear:** the terminal didn't answer
-  kb's question in time (over a very slow link, say), and doesn't support
-  the protocol either.
-- **The page is blurry or tiny:** set `--scale` to your display's pixel
-  ratio.
-- **Pages are slow on Apple Silicon, or a heavy one never finishes
-  loading:** check `kb doctor` for a note that kb is an Intel build. It
-  starts Chrome natively anyway, but reinstall kb for Apple Silicon:
-  `rustup target add aarch64-apple-darwin`, then
-  `cargo install --path . --target aarch64-apple-darwin`.
-- **Sites show their phone layout:** the pane is narrow. Widen it, zoom out
-  with Ctrl+-, or have the agent run `kb ctl viewport 1280`.
-- **A kb you can't find:** `kb list` shows the ones running, with the pane
-  each is in; quit one with Ctrl+Q in its pane.
-- **"Chrome didn't answer" or "didn't start loading" at start, on macOS:**
-  Chrome may be waiting for the keychain, which holds the key it encrypts
-  cookies with. This happens when kb runs with a `HOME` that isn't your own,
-  or as a service before you have logged in. Run kb with your own `HOME`,
-  from a session that is logged in. `KB_CHROME_ARGS=--use-mock-keychain`
-  also works, but then cookies are stored with a fixed key, readable by
-  anyone who can read the profile.
-- **"longer than a Unix socket's path can be":** kb's socket lives in
-  `~/.kittybrowser`, and Unix sockets allow about 100 characters of path.
-  Run kb with a shorter `HOME`.
-
-## Documentation
-
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how kb works, and the
-  decisions behind it.
-- [docs/ROADMAP.md](docs/ROADMAP.md): goals, non-goals and what's next.
-- [CHANGELOG.md](CHANGELOG.md): what changed in each version.
-- [CONTRIBUTING.md](.github/CONTRIBUTING.md): reporting bugs and sending pull
-  requests.
-- [AGENTS.md](AGENTS.md): instructions for coding agents working on this
-  repository.
+- [Using kb](docs/USING.md): all the keys, terminals, and notes for each OS.
+- [kb for agents and scripts](docs/AGENT-GUIDE.md): `kb ctl`, headless kb,
+  the MCP server, security.
+- [Configuration](docs/CONFIGURATION.md): flags and environment variables.
+- [Troubleshooting](docs/TROUBLESHOOTING.md): fixes for common problems.
+- [Architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md): how kb
+  works, and what's next.
+- [CHANGELOG](CHANGELOG.md) and [contributing](.github/CONTRIBUTING.md).
 
 ## License
 

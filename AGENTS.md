@@ -105,7 +105,7 @@ tests/smoke.rs         a headless kb driven with kb ctl, with KB_SMOKE=1
 3. Prefer failing loudly to a false success: a click that didn't land, a
    hidden element, a page that didn't load.
 4. Update `skill/SKILL.md` if agents should know about it, and the command
-   list in README.md.
+   list in docs/AGENT-GUIDE.md.
 5. Try it in a running kb on a real page, and on the failure cases.
 
 The skill is compiled into the binary; after changing `skill/SKILL.md`, run

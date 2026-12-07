@@ -288,7 +288,7 @@ fn browse(options: Options, profile: &std::path::Path, claim: control::Claim) ->
             chrome.close();
             return Err(format!(
                 "Chrome didn't start loading {} within {} s, so kb stopped. On macOS, Chrome can be waiting \
-                 for the keychain, as when HOME isn't the user's own; see Troubleshooting in kb's README",
+                 for the keychain, as when HOME isn't the user's own; see docs/TROUBLESHOOTING.md in kb's repository",
                 address.as_deref().unwrap_or(""),
                 FIRST_LOAD.as_secs()
             ));

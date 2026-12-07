@@ -9,6 +9,6 @@
 ## Checklist
 
 - [ ] `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass
-- [ ] Docs updated where they're affected (README.md, skill/SKILL.md, docs/ARCHITECTURE.md)
+- [ ] Docs updated where they're affected (README.md, docs/, skill/SKILL.md, docs/ARCHITECTURE.md)
 - [ ] CHANGELOG.md has an entry under "Unreleased", if users will notice
 - [ ] If an agent wrote parts of this, the description says which
