@@ -21,54 +21,64 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
+          # Both Macs on one runner, Intel built across from ARM: macOS
+          # runners are the ones a release waits longest for.
+          - name: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
           # The oldest runners, so the binaries need only an older glibc and
           # run on more distributions.
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
-          - target: x86_64-pc-windows-msvc
+          - name: windows-x86_64
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
-          - target: aarch64-pc-windows-msvc
+          - name: windows-aarch64
+            targets: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - run: rustup target add ${{ matrix.targets }}
+        shell: bash
       # No build cache: a release is built from nothing, so a cache written
       # by another workflow can't end up in it.
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         if: runner.os != 'Windows'
-        shell: bash
         run: |
-          name=kb-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/kb README.md LICENSE "$name"/
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - name: Package Windows
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+            name="kb-$target"
+            mkdir "$name"
+            cp "target/$target/release/kb" README.md LICENSE "$name"/
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
+      - name: Build and package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = 'kb-${{ matrix.target }}'
-          New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item 'target\${{ matrix.target }}\release\kb.exe', README.md, LICENSE -Destination $name
-          Compress-Archive -Path $name -DestinationPath "$name.zip"
-          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content "$name.zip.sha256" -Encoding ascii
+          foreach ($target in '${{ matrix.targets }}'.Split(' ')) {
+            cargo build --release --locked --target $target
+            if ($LASTEXITCODE) { exit 1 }
+            $name = "kb-$target"
+            New-Item -ItemType Directory -Path $name | Out-Null
+            Copy-Item "target\$target\release\kb.exe", README.md, LICENSE -Destination $name
+            Compress-Archive -Path $name -DestinationPath "$name.zip"
+            $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name.zip" | Set-Content "$name.zip.sha256" -Encoding ascii
+          }
       - uses: actions/upload-artifact@v7
         with:
-          name: kb-${{ matrix.target }}
+          name: kb-${{ matrix.name }}
           path: |
-            kb-${{ matrix.target }}.tar.gz*
-            kb-${{ matrix.target }}.zip*
+            kb-*.tar.gz*
+            kb-*.zip*
 
   publish:
     needs: build
