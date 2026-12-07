@@ -75,12 +75,12 @@ tests/smoke.rs         a headless kb driven with kb ctl, with KB_SMOKE=1
 
 - **Match the code around you.** Comments explain why, not what, in full
   sentences; names are plain words. Keep the comment density you find.
-- **Few dependencies.** kb depends on `libc`, `serde_json`, `png` and
-  `zune-jpeg` to decode frames, and `miniz_oxide` (already under `png`) to
-  compress what it sends through the terminal; on Windows, `windows-sys`
-  for the console, named pipes, ACLs and job objects, with only the
-  features it uses. Adding a crate needs a reason the standard library
-  can't meet, stated in the pull request.
+- **Few dependencies.** kb depends on `libc`, `serde_json`, and `png` to
+  decode frames, and `miniz_oxide` (already under `png`) to compress what
+  it sends through the terminal; on Windows, `windows-sys` for the console,
+  named pipes, ACLs and job objects, with only the features it uses. Adding
+  a crate needs a reason the standard library can't meet, stated in the
+  pull request.
 - **No async runtime.** Threads and channels; the app thread never blocks on
   Chrome. See "Agent tools" in docs/ARCHITECTURE.md for how commands wait.
 - **macOS, Linux and Windows.** Keep Unix and Win32 calls behind their

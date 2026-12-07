@@ -15,6 +15,9 @@ Notable changes to kb. The format follows
 - `kb ctl screenshot --out -` writes the PNG to the output, on every OS.
 - A smoke test (`KB_SMOKE=1 cargo test --test smoke`) drives a headless kb
   with a real browser; CI runs it on macOS, Linux and Windows.
+- `kb bench` no longer has its two JPEG modes (`jpeg 100` and `jpeg 90`,
+  pixels by file). kb only ever asks Chrome for PNG frames, so it no longer
+  decodes JPEG, and depends on one fewer crate (`zune-jpeg`).
 - kb's browser no longer loads extensions. Edge signs kb's profile in to
   the user's account by itself and syncs their extensions into it, and
   those opened pages of their own (Raycast's, Superhuman's), which kb showed

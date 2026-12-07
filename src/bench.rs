@@ -27,12 +27,6 @@ to a file.";
 
 const DEFAULT_URL: &str = "https://en.wikipedia.org/wiki/Web_browser";
 
-#[derive(Clone, Copy)]
-enum Source {
-    Png,
-    Jpeg(u32),
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Transfer {
     /// Chrome's PNG, passed through the pty as it came.
@@ -49,17 +43,14 @@ enum Transfer {
 
 struct Mode {
     name: &'static str,
-    source: Source,
     transfer: Transfer,
 }
 
 const MODES: &[Mode] = &[
-    Mode { name: "png through the pty", source: Source::Png, transfer: Transfer::Pty },
-    Mode { name: "png, moved layers through the pty", source: Source::Png, transfer: Transfer::Layers },
-    Mode { name: "png, moved layers by file", source: Source::Png, transfer: Transfer::LayersByFile },
-    Mode { name: "png, pixels by file", source: Source::Png, transfer: Transfer::File },
-    Mode { name: "jpeg 100, pixels by file", source: Source::Jpeg(100), transfer: Transfer::File },
-    Mode { name: "jpeg 90, pixels by file", source: Source::Jpeg(90), transfer: Transfer::File },
+    Mode { name: "png through the pty", transfer: Transfer::Pty },
+    Mode { name: "png, moved layers through the pty", transfer: Transfer::Layers },
+    Mode { name: "png, moved layers by file", transfer: Transfer::LayersByFile },
+    Mode { name: "png, pixels by file", transfer: Transfer::File },
 ];
 
 enum Msg {
@@ -273,10 +264,7 @@ fn run_modes(
         if scene == Scene::Scroll {
             bench.chrome.evaluate("scrollTo(0, 0)");
         }
-        match mode.source {
-            Source::Png => bench.chrome.start_screencast(),
-            Source::Jpeg(quality) => bench.chrome.start_screencast_jpeg(quality),
-        }
+        bench.chrome.start_screencast();
         bench.settle(Duration::from_millis(500))?;
 
         let mut wipe = Vec::new();
@@ -318,11 +306,7 @@ fn run_modes(
                 }
                 Transfer::File => {
                     let bytes = crate::base64::decode(&data).ok_or("Chrome sent a damaged frame")?;
-                    let pixels = match mode.source {
-                        Source::Png => graphics::decode_png(&bytes, Vec::new()),
-                        Source::Jpeg(_) => graphics::decode_jpeg(&bytes),
-                    }
-                    .ok_or("couldn't decode a frame")?;
+                    let pixels = graphics::decode_png(&bytes, Vec::new()).ok_or("couldn't decode a frame")?;
                     let path = graphics::write_frame(&pixels.data).map_err(|e| format!("writing a frame: {e}"))?;
                     graphics::put_file(&mut out, &path, &pixels, cols, rows);
                 }
