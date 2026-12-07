@@ -366,10 +366,41 @@ pub const READ_TEXT: &str = concat!(
   // Only the page's own text: which of two floating boxes is on top
   // isn't known, nor need be, as the hit test tells.
   const covered = (el, x, y) => !floats(el) && covers.some(c => x >= c.l && x < c.r && y >= c.t && y < c.b);
+  // A computed colour as red, green and blue from 0 to 255, then its
+  // alpha from 0 to 1 if it has one. Chrome gives `rgb(…)` or `rgba(…)`
+  // for most, whose numbers are these; but what `color-mix()` makes, and
+  // a colour set as `oklch()`, `lab()` or `color()`, comes in that form
+  // (`color(srgb 0.72 0.71 0.68)`), whose numbers are not: read as red,
+  // green and blue they made light text black. Chrome itself turns those
+  // into sRGB, by painting one pixel on a canvas.
+  const shades = new Map();
+  const rgbaOf = css => {
+    if (!shades.has(css)) {
+      let rgba = [];
+      if (/^rgba?\(/.test(css)) rgba = (css.match(/[\d.]+/g) || []).map(Number);
+      else {
+        try {
+          const ink = window.__kbInk || (window.__kbInk = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true }));
+          ink.clearRect(0, 0, 1, 1);
+          // A colour the canvas doesn't know leaves it the one before,
+          // which it writes this way; those here it writes as given.
+          ink.fillStyle = '#000';
+          ink.fillStyle = css;
+          if (ink.fillStyle !== '#000000') {
+            ink.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ink.getImageData(0, 0, 1, 1).data;
+            rgba = [r, g, b, a / 255];
+          }
+        } catch (e) {}
+      }
+      shades.set(css, rgba);
+    }
+    return shades.get(css);
+  };
   const painted = el => {
     if (/^(img|video|canvas|iframe|svg|picture|object|embed)$/.test(el.localName)) return true;
     const style = getComputedStyle(el);
-    const alpha = (style.backgroundColor.match(/[\d.]+/g) || []).map(Number)[3];
+    const alpha = rgbaOf(style.backgroundColor)[3];
     return style.backgroundImage !== 'none' || alpha === undefined || alpha > 0;
   };
   // Whether the text in `el`, at x, y, is the first thing painted there.
@@ -401,7 +432,7 @@ pub const READ_TEXT: &str = concat!(
       el.style.setProperty('-webkit-text-fill-color', 'currentcolor', 'important');
       return;
     }
-    const rgba = (style.color.match(/[\d.]+/g) || []).map(Number);
+    const rgba = rgbaOf(style.color);
     if (style.visibility !== 'visible' || rgba.length < 3 || (rgba.length > 3 && rgba[3] < 0.5)) return;
     // Text kept for screen readers alone: squeezed into a pixel and
     // clipped, or see-through.
@@ -650,6 +681,7 @@ pub const SHOW_TEXT: &str = r#"(() => {
   delete window.__kbHideText;
   delete window.__kbHidden;
   delete window.__kbTooMuch;
+  delete window.__kbInk;
 })()"#;
 
 /// Experimental: sets the page's type in a monospace face, a letter one
