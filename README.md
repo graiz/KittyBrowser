@@ -33,172 +33,123 @@ kb ctl check                    # from another pane: is the page healthy?
 kb skill install                # teach Claude Code (or any agent with skills) to use it
 ```
 
-**Status:** early but usable, version 0.3. Used daily on macOS in Rex and
-Ghostty, and tried on macOS in WezTerm and in tmux (in sixel); it should
-work in kitty, and it builds on Linux, but those haven't been tested yet. On
-Windows it runs natively in Windows Terminal, which is new ([Windows](#windows)).
+**Status:** early but usable. Used daily on macOS in Rex and Ghostty, and
+tried on macOS in WezTerm and in tmux (in sixel); it should work in kitty,
+and it builds on Linux, but those haven't been tested much yet. On Windows
+it runs natively in Windows Terminal, which is new ([Windows](#windows)).
 Reports are welcome, and if kb is useful to you, a star helps other people
 find it.
 
-## Quick start
+## Install
 
-With Chrome installed:
+You need Chrome, Chromium, Edge or Brave, and a terminal that can draw
+pictures ([which terminals](#terminals)).
+
+**macOS and Linux:**
 
 ```sh
-brew install graiz/tap/kittybrowser
-kb doctor                  # checks your terminal and Chrome, and says what to fix
+curl -fsSL https://raw.githubusercontent.com/graiz/kittybrowser/main/install.sh | sh
+```
+
+**Windows** (in PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 | iex
+```
+
+Then check your setup and open a page:
+
+```sh
+kb doctor                  # checks your terminal and browser, and says what to fix
 kb news.ycombinator.com
 ```
 
-Ctrl+/ shows the keys, Ctrl+Q quits (or Quit browser in the ⋮ menu at the right of the bar, which asks first).
-A window a page opens, such as a sign-in popup, is shown over the page;
-‹ › in the bar switch between open windows, and ✕ beside them (or Ctrl+W) closes the one shown.
-Downloads go where Chrome puts them, usually `~/Downloads`, and the bar
-shows how far one has come while it runs.
+Ctrl+/ shows the keys, and Ctrl+Q quits. To update, run the install command
+again.
 
-Without Homebrew, see [Install](#install) for the install script and
-`cargo install`.
+<details>
+<summary>Other ways to install, and uninstalling</summary>
 
-## Requirements
+**Homebrew** (macOS and Linux): `brew install graiz/tap/kittybrowser`, and
+`brew upgrade kittybrowser` to update.
 
-- **A terminal with the kitty graphics protocol:**
-  [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty)
-  or [Rex](https://www.superlogical.com). Where a terminal draws sixel
-  instead (Windows Terminal, foot, xterm, mlterm), kb draws pages in sixel:
-  whole each frame, so slower, but still in pixels. In
-  [WezTerm](https://wezterm.org), which has both, kb uses sixel, because
-  WezTerm draws kitty images laid over each other wrong and slows down until
-  it hangs; Kitty graphics mode in the ⋮ menu tries them anyway. kb knows
-  WezTerm by `TERM_PROGRAM`, which ssh doesn't pass on: over ssh, start kb
-  with `KB_SIXEL=1` (and `KB_FORCE`, which means kitty graphics, isn't for
-  WezTerm). Inside
-  tmux, kb draws in sixel when the terminal has it and tmux passes it on.
-  Terminal.app, screen and Zellij get pages in characters (below).
-- **Chrome, Chromium, Edge or Brave**, installed where kb can find it, or
-  named with `KB_CHROME`.
-- **Rust** (stable, from [rustup](https://rustup.rs)) only to build it from
-  source; Homebrew and the install script use a prebuilt kb.
+**Cargo**, which needs [Rust](https://rustup.rs): `cargo install
+kittybrowser` for the latest release, or `cargo install --git
+https://github.com/graiz/kittybrowser` for the latest code on main. On
+Windows this also needs the Visual Studio C++ build tools.
 
-`kb doctor` checks the first two. kb itself asks the terminal when it starts,
-and if it draws neither kitty graphics nor sixel, says why and offers to draw pages in
-characters instead (ASCII mode): the page's text as text, set in the
-terminal's own type so that it wraps where the terminal would, and pictures
-in coloured blocks matched to Chrome's pixels a cell at a time; hovering a
-picture shows its alt text. `KB_FORCE=1` skips the question. To see ASCII
-mode anywhere, choose ASCII mode in the ⋮ menu (under Select element), type
-`about:ascii` in the address field, start kb with `KB_ASCII=1`, or have an
-agent run `kb ctl ascii on`. To go back, choose Exit ASCII mode in the same
-place, type `about:ascii` again, or run `kb ctl ascii off`.
-`about:ascii-type` switches between the terminal's type and the page's own.
+**Where the scripts put kb:** `~/.local/bin` on macOS and Linux, and
+`%LOCALAPPDATA%\Programs\kb` on Windows, which the script adds to your PATH.
+`KB_INSTALL_DIR` puts it elsewhere. On a Linux without a prebuilt kb, such as
+Alpine, the script builds it with cargo instead.
 
-## Install
-
-Each release has a prebuilt kb for macOS and Linux, on Apple Silicon, ARM
-and Intel, and from the next release on, for Windows too (see
-[Windows](#windows)). Install it whichever way suits you:
-
-```sh
-brew install graiz/tap/kittybrowser     # Homebrew, on macOS or Linux
-
-curl -fsSL https://raw.githubusercontent.com/graiz/kittybrowser/main/install.sh | sh
-
-cargo install kittybrowser              # builds from crates.io; needs Rust
-```
-
-The install script puts kb in `~/.local/bin` (`KB_INSTALL_DIR` to put it
-elsewhere). Where there is no prebuilt kb, such as a Linux that uses musl,
-it builds with cargo instead, so it needs Rust there.
-
-### macOS
-
-```sh
-brew install --cask google-chrome       # if you don't have Chrome
-brew install graiz/tap/kittybrowser
-kb https://example.com
-```
-
-On a non-retina display, start it with `kb --scale 1`.
-
-### Linux
-
-Install Chrome or Chromium from your distribution or google.com/chrome, then
-kb with any of the ways above, and:
-
-```sh
-kb --scale 2 https://example.com    # --scale 2 on a HiDPI screen; the default is 1
-```
-
-kb looks for `google-chrome`, `google-chrome-stable`, `chromium`,
-`chromium-browser`, `microsoft-edge` and `brave-browser` on your `PATH`; set
-`KB_CHROME=/path/to/browser` for anything else. Linux builds cleanly but is
-untested, so please open an issue with what you find.
-
-### From source
-
-The latest code on main, not yet released:
-
-```sh
-cargo install --git https://github.com/graiz/kittybrowser
-```
-
-Or from a clone:
-
-```sh
-git clone https://github.com/graiz/kittybrowser
-cd kittybrowser
-cargo install --path .
-```
-
-### Windows
-
-kb runs natively on Windows 11, without WSL: in
-[Windows Terminal](https://aka.ms/terminal) (1.22 or later, which draws
-sixel), with Edge, Chrome, Chromium or Brave. Support is new: CI builds and
-tests it, and drives a headless kb with a real browser, but it hasn't had
-the daily use the Mac has. Reports are welcome.
-
-From the next release on, download the zip for your machine
-(`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` for ARM), and put
-the `kb.exe` in it on your PATH. Or build it from a clone, with Rust's MSVC toolchain and the Visual
-Studio C++ build tools (`cargo install kittybrowser` once it is released):
-
-```powershell
-cargo install --path .
-kb doctor
-kb https://example.com
-```
-
-The install script and Homebrew are for macOS and Linux. Set `KB_CHROME` to
-the browser's path if kb doesn't find it.
-
-kb keeps its profiles and settings in `%LOCALAPPDATA%\KittyBrowser`, which
-only you can open (an owner-only ACL), and `kb ctl`, `kb list` and `kb mcp`
-reach a kb through a named pipe that only you can open and nothing on the
-network can. Screenshots without `--out` go in a `screenshots` folder there;
-`--out -` writes the PNG to the output. Copying goes through the terminal
-(OSC 52), as elsewhere. View source opens Notepad unless `VISUAL` or
-`EDITOR` names another editor. Windows Terminal keeps some keys for itself
-(Ctrl+Tab, Ctrl+Shift+C); change its bindings, or kb's in
-`%LOCALAPPDATA%\KittyBrowser\keys`.
-
-### Updating
-
-Update the way you installed: `brew upgrade kittybrowser`, the install
-script again, or `cargo install kittybrowser` again (add `--force` if it says
-kb is already installed). To hear about new versions, watch the repository
-on GitHub for releases; the [CHANGELOG](CHANGELOG.md) says what changed. If
-you use the agent skill, run `kb skill install` afterwards so it matches the
-new version.
-
-### Uninstalling
+**Uninstalling:**
 
 ```sh
 kb skill remove                 # if you installed the agent skill
 kb mcp off                      # if you turned on the MCP server
-brew uninstall kittybrowser     # or cargo uninstall kittybrowser,
-                                # or rm ~/.local/bin/kb from the install script
+rm ~/.local/bin/kb              # or brew uninstall kittybrowser, or cargo uninstall kittybrowser
 rm -rf ~/.kittybrowser          # history, profiles and cookies
 ```
+
+On Windows, delete `%LOCALAPPDATA%\Programs\kb` and
+`%LOCALAPPDATA%\KittyBrowser`.
+
+If you use the agent skill, run `kb skill install` after updating so it
+matches the new version. The [CHANGELOG](CHANGELOG.md) says what changed.
+
+</details>
+
+## Terminals
+
+| Terminal | kb draws pages in |
+| --- | --- |
+| [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty), [Rex](https://www.superlogical.com) | Pixels, with kitty graphics: the fastest |
+| [WezTerm](https://wezterm.org), [Windows Terminal](https://aka.ms/terminal) 1.22+, foot, xterm, mlterm, and tmux in a terminal that has sixel | Pixels, with sixel: each frame whole, so slower |
+| Terminal.app, screen, Zellij | Characters (ASCII mode) |
+
+kb asks the terminal what it can draw when it starts, and `kb doctor` says
+what it found. Where the terminal draws neither, kb offers ASCII mode: the
+page's text as text, set in the terminal's own type, and pictures in
+coloured blocks; hovering a picture shows its alt text. To try ASCII mode
+anywhere, choose it in the ⋮ menu, type `about:ascii` in the address field,
+start kb with `KB_ASCII=1`, or have an agent run `kb ctl ascii on`; the same
+places turn it off. `about:ascii-type` switches between the terminal's type
+and the page's own.
+
+WezTerm has kitty graphics too, but draws overlapping kitty images wrong and
+slows down until it hangs, so kb uses sixel there (Kitty graphics mode in
+the ⋮ menu tries them anyway). kb knows WezTerm by `TERM_PROGRAM`, which ssh
+doesn't pass on, so over ssh start kb with `KB_SIXEL=1`.
+
+## Platform notes
+
+### macOS
+
+On a non-retina display, start kb with `--scale 1`.
+
+### Linux
+
+kb looks for `google-chrome`, `google-chrome-stable`, `chromium`,
+`chromium-browser`, `microsoft-edge` and `brave-browser` on your `PATH`; set
+`KB_CHROME=/path/to/browser` for anything else. On a HiDPI screen, start kb
+with `--scale 2`. Linux builds cleanly but has had little use, so please
+open an issue with what you find.
+
+### Windows
+
+kb runs natively on Windows 11, without WSL, in Windows Terminal 1.22 or
+later, with Edge, Chrome, Chromium or Brave. Support is new: CI builds and
+tests it with a real browser, but it hasn't had the daily use the Mac has.
+
+kb keeps its profiles and settings in `%LOCALAPPDATA%\KittyBrowser`, which
+only you can open (an owner-only ACL), and `kb ctl`, `kb list` and `kb mcp`
+reach a kb through a named pipe that only you can open and nothing on the
+network can. Screenshots without `--out` go in a `screenshots` folder there.
+View source opens Notepad unless `VISUAL` or `EDITOR` names
+another editor. Windows Terminal keeps some keys for itself (Ctrl+Tab,
+Ctrl+Shift+C); change its bindings, or kb's in
+`%LOCALAPPDATA%\KittyBrowser\keys`.
 
 ## Using kb
 
@@ -262,6 +213,11 @@ change at once.
   `--light` overrides that.
 - **The mouse pointer** changes over links, text and controls, in terminals
   that support it (kitty, Ghostty).
+- **Popups**, such as a sign-in window, are shown over the page; ‹ › in the
+  bar switch between open windows, and ✕ beside them (or Ctrl+W) closes the
+  one shown.
+- **Downloads** go where Chrome puts them, usually `~/Downloads`, and the
+  bar shows how far one has come while it runs.
 - **Zoom** reflows the page as in a desktop browser. Zoomed in, text is a
   little soft, because Chrome renders at 100% and the image is enlarged.
 

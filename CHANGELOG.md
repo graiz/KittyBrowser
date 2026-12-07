@@ -6,6 +6,12 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- Installing is one command on every OS: the install script on macOS and
+  Linux, and on Windows a new PowerShell script (`irm
+  https://raw.githubusercontent.com/graiz/kittybrowser/main/install.ps1 |
+  iex`) that puts kb in `%LOCALAPPDATA%\Programs\kb` and adds it to the
+  PATH. The README's install section is shorter, with the other ways to
+  install folded away.
 - ASCII mode draws text in its own colour when the page sets it with
   `color-mix()`, `oklch()`, `lab()` or `color()`. Such text was drawn black,
   which on a dark page left it unreadable: the body text of sites built

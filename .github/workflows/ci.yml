@@ -38,3 +38,19 @@ jobs:
         run: cargo test --test smoke -- --nocapture
         env:
           KB_SMOKE: "1"
+
+  # The install scripts only parse here: running them would install the last
+  # release, not this change.
+  installers:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: install.sh parses
+        shell: bash
+        run: sh -n install.sh
+      - name: install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
