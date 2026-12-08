@@ -63,8 +63,10 @@ the page are part of the image, left transparent, and the bar is drawn over
 them. A frame covers every box drawn on the page, so after one they are drawn
 again; a box that closes blanks its cells, taking the pixels with them, so
 the frame is drawn again then too. The logo is drawn in sixel too:
-every other frame of its light, each encoded once for the pane.s size, over
-a black painted once, as writing over a sixel image erases it. The agent's pointer is painted into the frame as it is encoded:
+every other frame of its light, each encoded once for the pane's size, over
+a black painted once, as writing over a sixel image erases it; a frame waits
+until the terminal has taken the last. The agent's pointer is painted into
+the frame as it is encoded:
 `SixelPage` keeps the last frame decoded, so moving the pointer re-encodes
 without decoding Chrome's PNG again. Each move sends the whole frame, so in
 sixel the pointer doesn't wiggle while it waits; it is drawn again only

@@ -856,9 +856,7 @@ fn browse(
         if let Some(due) = app.glide.next_due(Instant::now()) {
             wait = wait.min(due.max(GLIDE_STEP.saturating_sub(app.glided.elapsed())));
         }
-        if let Some(splash_wait) =
-            app.splash.as_ref().filter(|_| app.logo_draws()).and_then(|splash| splash.wait(app.loading))
-        {
+        if let Some(splash_wait) = app.splash_wait() {
             wait = wait.min(splash_wait);
         }
         if app.agent_last.is_some() {
@@ -1243,7 +1241,7 @@ fn browse(
                 app.drawn_mark = term::mark();
             }
         }
-        if app.logo_draws() && app.splash.as_ref().is_some_and(|splash| splash.due(app.loading)) {
+        if app.splash_wait().is_some_and(|wait| wait.is_zero()) {
             app.draw_splash();
         }
         app.move_cursor();
@@ -1316,6 +1314,10 @@ impl App {
         self.uncovered.borrow_mut().clear();
         if let Some(sixel) = &mut self.sixel {
             sixel.forget();
+        }
+        // The logo's black went with the rest.
+        if let Some(splash) = &mut self.splash {
+            splash.again();
         }
     }
 
@@ -1502,6 +1504,16 @@ impl App {
         self.by_file || self.sixel.is_some()
     }
 
+    /// How long until the logo's next frame is due, if one will be. In sixel
+    /// a frame is the whole logo sent again, so none is due until the
+    /// terminal has taken the last: over a slow link they would pile up in
+    /// the writer, and the first page wait behind them.
+    fn splash_wait(&self) -> Option<Duration> {
+        let splash = self.splash.as_ref().filter(|_| self.logo_draws())?;
+        let wait = splash.wait(self.loading)?;
+        (self.sixel.is_none() || term::reached(self.drawn_mark)).then_some(wait)
+    }
+
     fn draw_splash(&mut self) {
         let cell = self.cell();
         let (cols, rows) = (self.window.cols, self.page_rows());
@@ -1524,6 +1536,9 @@ impl App {
         self.render_modal(&mut out);
         out.extend_from_slice(b"\x1b[?2026l");
         term::write(&out);
+        if self.sixel.is_some() {
+            self.drawn_mark = term::mark();
+        }
     }
 
     /// Show again what a box covered at `rect`, once it is gone: blank
@@ -1626,8 +1641,8 @@ impl App {
             None => Some(SixelPage::default()),
         };
         self.note(if self.sixel.is_some() { "Pages in sixel" } else { "Pages in kitty graphics" });
-        // The logo and the pointer are kitty images, drawn again as needed;
-        // the page starts again from a clean screen either way.
+        // The logo isn't shown again, and the pointer is drawn again as
+        // needed; the page starts again from a clean screen either way.
         self.splash = None;
         self.cursor = None;
         self.clear();
@@ -1929,6 +1944,13 @@ impl App {
         term::write(&out);
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
+        }
+        // Under the logo, in sixel, a box that closed took the logo's pixels
+        // in its cells with it: the logo is drawn again, whole.
+        if !self.uncovered.borrow().is_empty() {
+            if let Some(splash) = &mut self.splash {
+                splash.again();
+            }
         }
         // A box that closed took the sixel pixels under it with it; and
         // under tmux, a box that opened or moved over the page deleted it.

@@ -72,6 +72,7 @@ impl Splash {
 
     /// Whether it is time for the next frame: while `loading`, one each
     /// FRAME_GAP; otherwise only to come to rest.
+    #[cfg(test)]
     pub fn due(&self, loading: bool) -> bool {
         self.wait(loading).is_some_and(|wait| wait.is_zero())
     }
@@ -130,9 +131,10 @@ impl Splash {
             if image.is_none() {
                 *image = sixel::image(pixels, size.0, size.1);
             }
-            // A sixel image goes where the cursor is. The logo ends above
-            // the pane's last row, so the screen doesn't scroll for it.
-            if let Some(image) = image {
+            // A sixel image goes where the cursor is, and one that reaches
+            // the screen's last row scrolls it: in a pane too low for the
+            // logo to end above that row, only the black is shown.
+            if let Some(image) = image.as_ref().filter(|_| height < rows) {
                 out.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
                 out.extend_from_slice(image);
             }
@@ -279,24 +281,29 @@ mod tests {
         splash.draw(&mut first, 80, 24, (10, 20), 2, true);
         let first = String::from_utf8_lossy(&first).into_owned();
         // Black cells, then a sixel image at the cursor, and no kitty escape.
-        assert!(first.contains(BLACK) && first.contains("P") && !first.contains("_G"), "{first:?}");
+        assert!(first.contains(BLACK) && first.contains("\x1bP") && !first.contains("\x1b_G"), "{first:?}");
         assert_eq!(splash.next, SIXEL_STEP);
         let mut second = Vec::new();
         splash.draw(&mut second, 80, 24, (10, 20), 2, true);
         let second = String::from_utf8_lossy(&second).into_owned();
-        assert!(!second.contains(BLACK) && second.contains("P"), "{second:?}");
+        assert!(!second.contains(BLACK) && second.contains("\x1bP"), "{second:?}");
         assert_eq!(splash.encoded.1.iter().flatten().count(), 2);
         // Another size of pane: the black again, and the frames anew.
         splash.draw(&mut Vec::new(), 100, 30, (10, 20), 2, false);
         assert_eq!(splash.encoded.1.iter().flatten().count(), 1);
         assert_eq!(splash.painted, Some((100, 30, (10, 20))));
+        // A pane of one row: the image would scroll the screen, so none.
+        let mut low = Vec::new();
+        splash.draw(&mut low, 80, 1, (10, 20), 2, true);
+        let low = String::from_utf8_lossy(&low).into_owned();
+        assert!(low.contains(BLACK) && !low.contains("\x1bP"), "{low:?}");
         // Something covered it: all of it is drawn again.
         splash.again();
         assert!(splash.painted.is_none() && splash.due(false));
         // Taking it away sends nothing kitty's either.
         let mut gone = Vec::new();
         splash.remove(&mut gone, 2);
-        assert_eq!(gone, b"[0m[2;1H[J");
+        assert_eq!(gone, b"\x1b[0m\x1b[2;1H\x1b[J");
     }
 
     #[test]
