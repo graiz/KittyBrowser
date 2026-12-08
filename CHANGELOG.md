@@ -6,6 +6,10 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- The logo, and the light that circles it while the first page loads, are
+  drawn in sixel too: in Windows Terminal, where there was only a black
+  pane until the page came.
+
 ## 0.4.0 — 2026-12-07
 
 - Installing is one command on every OS: the install script on macOS and

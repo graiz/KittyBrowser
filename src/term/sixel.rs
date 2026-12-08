@@ -178,6 +178,13 @@ impl SixelPage {
     }
 }
 
+/// `pixels` scaled to `width` by `height`, nearest pixel, as one sixel
+/// image, what is see-through in it on black: the logo, which is drawn
+/// where the cursor is. None for a size no terminal would take.
+pub fn image(pixels: &Pixels, width: u32, height: u32) -> Option<Vec<u8>> {
+    encode(pixels, (width, height), Area { x: 0, y: 0, width, height }, 0, None)
+}
+
 /// A rectangle of the page, in pixels from its top left.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Area {
