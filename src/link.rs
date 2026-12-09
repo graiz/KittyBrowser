@@ -40,6 +40,8 @@ const IN_FLIGHT: Duration = Duration::from_millis(120);
 const MAX_WAITING: usize = 4;
 /// The part of a slow link a page left alone may use.
 const IDLE_SHARE: f64 = 0.25;
+/// An answer slower than this, and the terminal is taken to be behind.
+const SLOW_ANSWER: Duration = Duration::from_millis(100);
 /// The longest a page left alone waits between frames on a slow link.
 const IDLE_MAX: Duration = Duration::from_secs(2);
 /// A lone request goes when nothing has for this long.
@@ -148,7 +150,18 @@ impl Link {
     /// The least time between frames while the page is left alone, for a
     /// frame of `bytes`: a page that animates by itself takes at most a
     /// quarter of a slow link, leaving the rest for what the user does.
+    ///
+    /// A terminal slow to answer, whatever the frames' size (by file only
+    /// names cross the pty, and the terminal reads the pixels itself), gets
+    /// a frame at most every four of its answers' times.
     pub fn idle_gap(&self, bytes: usize) -> Duration {
+        let by_answer = self.last.filter(|last| *last > SLOW_ANSWER).map_or(Duration::ZERO, |last| last * 4);
+        self.share_gap(bytes).max(by_answer).min(IDLE_MAX)
+    }
+
+    /// The least time between draws of `bytes` for them to take no more
+    /// than a quarter of a slow link: for an animation, and for sharpening.
+    pub fn share_gap(&self, bytes: usize) -> Duration {
         match self.budget() {
             Some(_) => {
                 Duration::from_secs_f64(bytes as f64 / (self.rate.unwrap_or(f64::MAX) * IDLE_SHARE)).min(IDLE_MAX)
@@ -219,9 +232,10 @@ mod tests {
         link.answered(at + ms(430));
         let budget = link.budget().unwrap();
         assert!((14_000..16_000).contains(&budget), "{budget}");
-        // A quarter of 250 KB a second: a 25 KB frame every 400 ms.
-        let gap = link.idle_gap(25_000).as_millis();
-        assert!((350..450).contains(&gap), "{gap}");
+        // A quarter of 250 KB a second would be a 25 KB frame every 400
+        // ms, but the last answer took 430 ms: every four of those.
+        assert_eq!(link.idle_gap(25_000), ms(1720));
+        assert_eq!(link.idle_gap(1_000_000), IDLE_MAX);
         // One frame waiting that takes long: no second.
         let at = at + ms(500);
         link.sent(100_000, at);
@@ -238,5 +252,10 @@ mod tests {
         }
         assert_eq!(link.budget(), None);
         assert_eq!(link.idle_gap(400_000), Duration::ZERO);
+        // Small frames, but the terminal took 300 ms to answer.
+        let at = start + ms(200);
+        link.sent(300, at);
+        link.answered(at + ms(300));
+        assert_eq!(link.idle_gap(300), ms(1200));
     }
 }

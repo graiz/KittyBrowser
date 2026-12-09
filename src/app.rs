@@ -1395,7 +1395,7 @@ impl App {
             self.link.sent(0, now);
         }
         self.last_input.elapsed() >= SETTLE
-            && self.last_drawn.elapsed() >= self.link.idle_gap(self.frame_bytes)
+            && self.last_drawn.elapsed() >= self.link.share_gap(self.frame_bytes)
             && self.ascii.is_none()
             && self.sixel.is_none()
             && self.page.soft()

@@ -6,6 +6,28 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- Scrolling over a slow link (ssh, or Rex showing kb on another machine)
+  keeps up. Each frame asks the terminal to say when it has it, and the
+  next waits for that rather than piling up behind it: on a 2 Mbit/s link,
+  CNN went from under a frame a second, each up to 3.7 seconds late, to 6
+  to 9 frames a second, none more than 0.7 seconds late. On such a link
+  frames are softened to arrive in time, and sent sharp once the page has
+  been still for 300 ms, and a page that animates by itself (an
+  advertisement) takes at most a quarter of the link.
+- While scrolling, the page moves at once, before Chrome's next frame;
+  what comes into view fills in a moment later. On a test page the page
+  followed the finger within 4 ms instead of 96 on a fast link, and 100 to
+  140 instead of 212 to 260 on a 2 Mbit/s one.
+- A sticky header, or a bar fixed to the bottom of the page, is no longer
+  sent again with every step of a scroll.
+- Arrow keys and Page Down scroll in one step, not an animation: held over
+  a slow link, the animations queued up, and the page came to rest seconds
+  after the key.
+- The page's scale follows the terminal's cells: 2 if a cell is 24 pixels
+  tall or more, else 1. It was 2 on any Mac, which on a 1x display, or a
+  terminal reached from one, laid pages out at half the pane's width.
+  `--scale` still sets it.
+
 - The logo, and the light that circles it while the first page loads, are
   drawn in sixel too: in Windows Terminal, where there was only a black
   pane until the page came.
