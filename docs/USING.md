@@ -99,14 +99,14 @@ doesn't pass on, so over ssh start kb with `KB_SIXEL=1`.
 
 ### macOS
 
-On a non-retina display, start kb with `--scale 1`.
+kb picks the scale from the size of the terminal's cells; if pages look too
+big or too small, start it with `--scale 1` or `--scale 2`.
 
 ### Linux
 
 kb looks for `google-chrome`, `google-chrome-stable`, `chromium`,
 `chromium-browser`, `microsoft-edge` and `brave-browser` on your `PATH`; set
-`KB_CHROME=/path/to/browser` for anything else. On a HiDPI screen, start kb
-with `--scale 2`. Linux builds cleanly but has had little use, so please
+`KB_CHROME=/path/to/browser` for anything else. Linux builds cleanly but has had little use, so please
 open an issue with what you find.
 
 ### Windows

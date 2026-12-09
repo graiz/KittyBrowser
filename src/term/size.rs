@@ -13,6 +13,32 @@ pub struct Window {
     pub height_px: u16,
 }
 
+/// Device pixels per CSS pixel for a terminal whose cells are `window`'s:
+/// cells 24 pixels tall or more are a high-density screen's (or a large
+/// font's, which the page then matches). None if the terminal doesn't say
+/// its size in pixels.
+pub fn scale_for(window: &Window) -> Option<f64> {
+    if window.width_px == 0 || window.height_px == 0 || window.rows == 0 {
+        return None;
+    }
+    Some(if window.height_px / window.rows >= 24 { 2.0 } else { 1.0 })
+}
+
+/// `scale_for` the pane, waiting up to a moment for it to say its size in
+/// pixels, which a new pane may not have yet.
+pub fn settled_scale() -> Option<f64> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(scale) = window().as_ref().and_then(scale_for) {
+            return Some(scale);
+        }
+        if start.elapsed() > std::time::Duration::from_millis(300) {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 pub fn window() -> Option<Window> {
     #[cfg(windows)]
     {
@@ -35,5 +61,20 @@ pub fn window() -> Option<Window> {
             return None;
         }
         Some(Window { cols: size.ws_col, rows: size.ws_row, width_px: size.ws_xpixel, height_px: size.ws_ypixel })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_follows_the_cells() {
+        let window = |rows, height_px| Window { cols: 100, rows, width_px: 800, height_px };
+        // A 1x screen's 14 or 16 pixel cells, and a Retina screen's 34.
+        assert_eq!(scale_for(&window(48, 672)), Some(1.0));
+        assert_eq!(scale_for(&window(45, 720)), Some(1.0));
+        assert_eq!(scale_for(&window(50, 1700)), Some(2.0));
+        assert_eq!(scale_for(&window(50, 0)), None);
     }
 }

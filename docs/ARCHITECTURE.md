@@ -411,8 +411,13 @@ window size every 100 ms rather than handling SIGWINCH; a new Rex pane
 reports 80x24 for a moment before it is laid out, and the poll picks up the
 real size.
 
-The device pixel ratio is not reported by the terminal: `--scale`, default 2
-on macOS.
+The device pixel ratio is not reported by the terminal, so it is guessed
+from the cell: 2 if a cell is 24 pixels tall or more (a Retina screen's,
+or a large font's, which the page then matches), else 1. Without pixel
+sizes it is 2 on macOS and 1 elsewhere. `--scale` sets it. It is worked out
+once, at start, as Chrome's scale is fixed per run. Before, it was always 2
+on macOS, which on a 1x display, or in a terminal reached from one, laid
+pages out half as wide as the pane, in a phone's layout.
 
 ### Input (`input.rs`)
 
