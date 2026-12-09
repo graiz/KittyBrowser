@@ -350,6 +350,9 @@ const TICK: Duration = Duration::from_millis(100);
 const GLIDE_STEP: Duration = Duration::from_millis(8);
 /// Presses this close in time and place count as a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// How long the page is left alone before what was softened to fit a slow
+/// link is sharpened.
+const SETTLE: Duration = Duration::from_millis(300);
 /// How long after the last key, click or command the page counts as in use.
 const ACTIVE: Duration = Duration::from_millis(500);
 /// The least time between frames when the page isn't in use, and when the
@@ -542,6 +545,12 @@ struct App {
     undrawn: Undrawn,
     /// Where the last frame drawn ends in what was written to the terminal.
     drawn_mark: u64,
+    /// How fast frames reach the terminal; a frame waits for the last.
+    link: crate::link::Link,
+    /// How many bytes the last frame took to draw, to pace a slow link.
+    frame_bytes: usize,
+    /// When the last frame, or sharpening, was drawn.
+    last_drawn: Instant,
     /// When Chrome was last told it may send another frame.
     last_ack: Instant,
     /// Mouse buttons held, as a DevTools mask.
@@ -784,6 +793,9 @@ fn browse(
         glided: Instant::now(),
         undrawn: Undrawn::default(),
         drawn_mark: 0,
+        link: crate::link::Link::default(),
+        frame_bytes: 0,
+        last_drawn: Instant::now(),
         last_ack: Instant::now(),
         buttons: 0,
         last_press: None,
@@ -868,9 +880,13 @@ fn browse(
         if app.agent_last.is_some() {
             wait = wait.min(cursor::FRAME_GAP);
         }
-        // A drawing held back for the terminal goes as soon as it can.
-        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
+        // A drawing held back for the terminal goes as soon as it can: a
+        // frame once the terminal has answered for the last (see `link`).
+        if app.drawable(Instant::now()) {
             wait = Duration::ZERO;
+        }
+        if let Some(due) = app.link.next_due() {
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(wait) {
             Ok(message) => messages.push(message),
@@ -977,6 +993,7 @@ fn browse(
                         app.chrome.insert_text(&text);
                     }
                 }
+                Msg::Term(Event::Status) => app.link.answered(Instant::now()),
                 Msg::Term(Event::CellSize { width, height }) => {
                     log(format_args!("terminal reports cell {width}x{height}"));
                     if app.reported_cell != Some((width, height)) {
@@ -1263,8 +1280,12 @@ fn browse(
         // latest frame, not every frame that came meanwhile.
         app.undrawn.frame |= new_frame;
         app.undrawn.other |= redraw;
-        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
-            let Undrawn { frame, .. } = std::mem::take(&mut app.undrawn);
+        if app.sharpen_due(Instant::now()) {
+            app.sharpen();
+        } else if app.drawable(Instant::now()) {
+            let frame = app.undrawn.frame && app.link.ready(Instant::now());
+            app.undrawn.other = false;
+            app.undrawn.frame &= !frame;
             app.draw(frame);
             if frame {
                 app.drawn_mark = term::mark();
@@ -1318,13 +1339,55 @@ impl App {
     /// using the page; otherwise a page that moves by itself gets ten frames
     /// a second, or two if the pane isn't the one in use, and Chrome is
     /// spared drawing and encoding the rest.
+    /// Whether what waits to be drawn can be now: the terminal has taken
+    /// the last drawing, and a new frame waits too for the terminal to
+    /// have shown the frames before it.
+    fn drawable(&mut self, now: Instant) -> bool {
+        let wanted = self.undrawn.other || (self.undrawn.frame && self.link.ready(now));
+        wanted && term::reached(self.drawn_mark)
+    }
+
+    /// Whether to send the page's own pixels where they show softened: the
+    /// page has been left alone a while, and the terminal has the rest.
+    fn sharpen_due(&mut self, now: Instant) -> bool {
+        if self.link.ping_due(now) && term::reached(self.drawn_mark) {
+            term::write(crate::link::QUERY);
+            self.link.sent(0, now);
+        }
+        self.last_input.elapsed() >= SETTLE
+            && self.last_drawn.elapsed() >= self.link.idle_gap(self.frame_bytes)
+            && self.ascii.is_none()
+            && self.sixel.is_none()
+            && self.page.soft()
+            && self.link.ready(now)
+            && term::reached(self.drawn_mark)
+    }
+
+    /// Sharpen what shows softened, as much as the link takes in a few
+    /// frames' time.
+    fn sharpen(&mut self) {
+        let mut out = b"\x1b[?2026h".to_vec();
+        let area = self.link.budget().map_or(u64::MAX, |budget| (budget as u64 * 4).max(200_000));
+        if let Some(sent) = self.page.sharpen(&mut out, area) {
+            crate::trace::event("sharpen", format_args!("{sent}"));
+        }
+        out.extend_from_slice(b"\x1b[?2026l");
+        self.frame_bytes = out.len();
+        self.last_drawn = Instant::now();
+        if self.link.sent(out.len(), Instant::now()) {
+            out.extend_from_slice(crate::link::QUERY);
+        }
+        term::write(&out);
+        self.drawn_mark = term::mark();
+    }
+
     fn frame_gap(&self) -> Duration {
         if self.last_input.elapsed() < ACTIVE {
             Duration::ZERO
         } else if self.focused {
-            IDLE_GAP
+            IDLE_GAP.max(self.link.idle_gap(self.frame_bytes))
         } else {
-            UNFOCUSED_GAP
+            UNFOCUSED_GAP.max(self.link.idle_gap(self.frame_bytes))
         }
     }
 
@@ -1949,7 +2012,10 @@ impl App {
                     self.sixel_holes = holes;
                     drawn
                 }
-                (None, None) => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
+                (None, None) => {
+                    self.page.set_budget(self.link.budget());
+                    self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2)
+                }
             };
             crate::trace::event("draw", format_args!("{:.1}ms\t{drawn}", start.elapsed().as_secs_f64() * 1000.0));
             log(format_args!("drew {drawn}"));
@@ -1970,6 +2036,13 @@ impl App {
         self.render_modal(&mut out);
         self.render_tip(&mut out, tip);
         out.extend_from_slice(b"\x1b[?2026l");
+        if frame {
+            self.frame_bytes = out.len();
+            self.last_drawn = Instant::now();
+        }
+        if frame && self.link.sent(out.len(), Instant::now()) {
+            out.extend_from_slice(crate::link::QUERY);
+        }
         term::write(&out);
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));

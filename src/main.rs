@@ -22,6 +22,7 @@ mod files;
 mod headless;
 mod history;
 mod keys;
+mod link;
 mod mcp;
 mod menu;
 mod modal;

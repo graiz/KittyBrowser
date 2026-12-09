@@ -180,6 +180,11 @@ pub struct Layers {
     files_sent: VecDeque<(u64, PathBuf)>,
     /// Draws so far, whole or not, to age the files by.
     draws: u64,
+    /// The most bytes a draw should send through the pty, when the link is
+    /// slow (see `link::Link::budget`): past it, pixels are softened.
+    budget: Option<usize>,
+    /// Where the last frame was drawn, for `sharpen`.
+    page: Option<Page>,
 }
 
 /// An image the terminal holds, placed or not, and what is in it. Once a
@@ -192,6 +197,9 @@ struct Held {
     pixels: Pixels,
     /// The draw it last showed in.
     used: u64,
+    /// Sent softened, to fit a slow link: its pixels are what the terminal
+    /// shows, not the page's, and `sharpen` sends the page's in its place.
+    soft: bool,
     /// Where each row that occurs once in it is, by a hash of its columns
     /// `.0` to `.0 + .1`: made when first looked in, kept for next time.
     rows: Vec<(u32, u32, Rows)>,
@@ -216,6 +224,63 @@ impl Layers {
     /// Send by file from now on, if `files`, or through the pty.
     pub fn by_file(&mut self, files: bool) {
         self.files = files;
+    }
+
+    /// Keep what a draw sends through the pty to about `budget` bytes, by
+    /// softening its pixels; None sends them as they are.
+    pub fn set_budget(&mut self, budget: Option<usize>) {
+        self.budget = budget;
+    }
+
+    /// Whether some of what shows was sent softened.
+    pub fn soft(&self) -> bool {
+        self.page.is_some_and(|page| {
+            let width = self.shown.as_ref().map_or(0, |shown| shown.pixels.width);
+            soft_rows(&self.placements, &self.held, width, page).contains(&true)
+        })
+    }
+
+    /// Send the page's own pixels over what shows softened, up to about
+    /// `max_area` pixels of it, top first, in bands as wide as the page.
+    /// Returns how many strips went, or None if nothing showed softened.
+    pub fn sharpen(&mut self, out: &mut Vec<u8>, max_area: u64) -> Option<usize> {
+        let page = self.page?;
+        let shown = self.shown.take()?;
+        let rows = soft_rows(&self.placements, &self.held, shown.pixels.width, page);
+        let Some(first) = rows.iter().position(|&soft| soft) else {
+            self.shown = Some(shown);
+            return None;
+        };
+        // From the first soft row, as many rows as `max_area` allows, but
+        // never less than one row of cells.
+        let tall = (max_area / shown.pixels.width.max(1) as u64).max(page.cell.1 as u64) as u32;
+        let first = first as u32 * page.cell.1;
+        let last = (first + tall).min(shown.pixels.height);
+        let mut strips = Vec::new();
+        let mut y = first;
+        while y < last {
+            let row = (y / page.cell.1) as usize;
+            let bottom = ((row as u32 + 1) * page.cell.1).min(last);
+            if rows[row] {
+                match strips.last_mut() {
+                    Some(Rect { y: top, height, .. }) if *top + *height == y => *height = bottom - *top,
+                    _ => strips.push(Rect { x: 0, y, width: shown.pixels.width, height: bottom - y }),
+                }
+            }
+            y = bottom;
+        }
+        let regions = [Region { x: 0..shown.pixels.width, shift: 0 }];
+        let budget = self.budget.take();
+        let sent = match self.patch(out, &shown.pixels, &regions, &strips, None, page) {
+            Ok(sent) => sent,
+            Err(_) => {
+                self.whole_raw(out, &shown.pixels, 1, page);
+                1
+            }
+        };
+        self.budget = budget;
+        self.shown = Some(shown);
+        Some(sent)
     }
 
     /// The screen was cleared of images: the next draw sends the whole frame.
@@ -250,6 +315,7 @@ impl Layers {
         let new = crop(new, cols as u32 * cell.0, rows as u32 * cell.1, bytes)?;
         let hashes = column_hashes(&new, cell.0);
         let page = Page { top, cell, height: new.height };
+        self.page = Some(page);
 
         let old = self.shown.take().filter(|old| {
             (old.pixels.width, old.pixels.height, old.pixels.alpha) == (new.width, new.height, new.alpha)
@@ -293,6 +359,14 @@ impl Layers {
     /// Replace everything with the frame Chrome sent, which may be a pixel
     /// or two larger than `new` (its cropped copy): only `new`'s part shows.
     fn whole(&mut self, out: &mut Vec<u8>, png_base64: &str, new: &Pixels, page: Page) {
+        // Too big for a slow link: softened, as compressed pixels.
+        if let Some(budget) = self.budget.filter(|_| !self.files) {
+            if png_base64.len() / 4 * 3 > budget {
+                let factor = if png_base64.len() / 4 * 3 > budget * 6 { 4 } else { 2 };
+                self.whole_raw(out, new, factor, page);
+                return;
+            }
+        }
         self.placements.clear();
         for held in self.held.drain(..) {
             delete_image(out, held.id);
@@ -313,7 +387,33 @@ impl Layers {
         }
         self.placements.push(placement);
         let pixels = Pixels { data: new.data.clone(), ..*new };
-        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new() });
+        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new(), soft: false });
+    }
+
+    /// Replace everything with `new`, softened by `factor` (1 for not at
+    /// all), as compressed pixels through the pty.
+    fn whole_raw(&mut self, out: &mut Vec<u8>, new: &Pixels, factor: u32, page: Page) {
+        self.placements.clear();
+        for held in self.held.drain(..) {
+            delete_image(out, held.id);
+        }
+        (self.next_image, self.next_placement, self.next_z) = (0, 0, BOTTOM_Z);
+        let placement = self.new_placement(Rect { x: 0, y: 0, width: new.width, height: new.height }, &[]);
+        page.cursor(out, &placement);
+        let pixels = soften(new, factor);
+        let keys = format!(
+            "a=T,f={},s={},v={},o=z,i={},p={},z={},C=1,q=2",
+            if new.alpha { 32 } else { 24 },
+            new.width,
+            new.height,
+            placement.image,
+            placement.id,
+            placement.z
+        );
+        transmit(out, &keys, &crate::base64::encode(&compress(&pixels.data)));
+        self.placements.push(placement);
+        let soft = factor > 1;
+        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new(), soft });
     }
 
     /// Move the placements as `regions` say and lay `strips` of `new` over
@@ -418,9 +518,8 @@ impl Layers {
         // pixels go compressed.
         let files: Vec<Option<std::path::PathBuf>> =
             cuts.iter().map(|cut| self.files.then(|| write_frame(&cut.data).ok()).flatten()).collect();
-        let compressed: Vec<Vec<u8>> = match files.iter().all(Option::is_some) {
-            true => vec![Vec::new(); cuts.len()],
-            false => std::thread::scope(|scope| {
+        let squeeze = |cuts: &[Pixels]| -> Vec<Vec<u8>> {
+            std::thread::scope(|scope| {
                 let work: Vec<_> = cuts
                     .iter()
                     .zip(&files)
@@ -429,8 +528,32 @@ impl Layers {
                     })
                     .collect();
                 work.into_iter().map(|done| done.join().unwrap_or_default()).collect()
-            }),
+            })
         };
+        let (mut cuts, mut compressed) = match files.iter().all(Option::is_some) {
+            true => (cuts, vec![Vec::new(); sent.len()]),
+            false => {
+                let compressed = squeeze(&cuts);
+                (cuts, compressed)
+            }
+        };
+        // Too much for a slow link: the pixels averaged in blocks, which
+        // compress to a third or a tenth, sharpened once the page is still.
+        let mut soft = false;
+        if let Some(budget) = self.budget.filter(|_| files.iter().all(Option::is_none)) {
+            let full: Vec<Pixels> = std::mem::take(&mut cuts);
+            for factor in [2, 4] {
+                if compressed.iter().map(Vec::len).sum::<usize>() <= budget {
+                    break;
+                }
+                cuts = full.iter().map(|cut| soften(cut, factor)).collect();
+                compressed = squeeze(&cuts);
+                soft = true;
+            }
+            if cuts.is_empty() {
+                cuts = full;
+            }
+        }
         let count = sent.len();
         for (((placement, pixels), file), data) in sent.into_iter().zip(cuts).zip(files).zip(compressed) {
             page.cursor(out, placement);
@@ -451,7 +574,14 @@ impl Layers {
                     transmit(out, &keys, &crate::base64::encode(&data));
                 }
             }
-            self.held.push(Held { id: placement.image, x: placement.x, pixels, used: self.clock, rows: Vec::new() });
+            self.held.push(Held {
+                id: placement.image,
+                x: placement.x,
+                pixels,
+                used: self.clock,
+                rows: Vec::new(),
+                soft,
+            });
         }
         self.placements = next.into_iter().zip(shows).filter(|(_, shows)| *shows).map(|(p, _)| p).collect();
         self.tidy(out, new.width as u64 * new.height as u64);
@@ -518,7 +648,10 @@ impl Layers {
         let mut done = vec![false; strip.height as usize];
         let hashes: Vec<u64> = (0..strip.height).map(|y| row_hash(line(new, strip.x, strip.y + y))).collect();
         for held in self.held.iter_mut().rev() {
-            if held.pixels.alpha != new.alpha || strip.x < held.x || strip.x + strip.width > held.x + held.pixels.width
+            if held.soft
+                || held.pixels.alpha != new.alpha
+                || strip.x < held.x
+                || strip.x + strip.width > held.x + held.pixels.width
             {
                 continue;
             }
@@ -685,6 +818,35 @@ fn visible(placements: &[Placement], width: u32, page: Page) -> Vec<bool> {
     shows
 }
 
+/// Which rows of cells of a page `width` pixels wide show something sent
+/// softened: in a cell, the topmost placement that covers all of it shows;
+/// one that covers only part of it counts as showing too, which errs
+/// towards sharpening.
+fn soft_rows(placements: &[Placement], held: &[Held], width: u32, page: Page) -> Vec<bool> {
+    let (cols, rows) = (width.div_ceil(page.cell.0) as usize, page.height.div_ceil(page.cell.1) as usize);
+    let mut cells = vec![false; cols * rows];
+    let mut order: Vec<&Placement> = placements.iter().collect();
+    order.sort_by_key(|p| p.z);
+    for placement in order {
+        let soft = held.iter().any(|h| h.id == placement.image && h.soft);
+        let rect = placement.on_page();
+        let (left, top) = (rect.x / page.cell.0, rect.y / page.cell.1);
+        let (right, bottom) =
+            ((rect.x + rect.width).div_ceil(page.cell.0), (rect.y + rect.height).div_ceil(page.cell.1));
+        for row in top as usize..(bottom as usize).min(rows) {
+            for col in left as usize..(right as usize).min(cols) {
+                let whole = (col as u32 * page.cell.0 >= rect.x)
+                    && ((col as u32 + 1) * page.cell.0 <= rect.x + rect.width)
+                    && (row as u32 * page.cell.1 >= rect.y)
+                    && ((row as u32 + 1) * page.cell.1 <= rect.y + rect.height);
+                let cell = &mut cells[row * cols + col];
+                *cell = if whole { soft } else { *cell || soft };
+            }
+        }
+    }
+    cells.chunks(cols.max(1)).map(|row| row.contains(&true)).collect()
+}
+
 /// Where the page is on the screen.
 #[derive(Clone, Copy)]
 struct Page {
@@ -754,6 +916,43 @@ fn split(strips: &[Rect], threads: usize) -> Vec<Rect> {
         }
     }
     pieces
+}
+
+/// `pixels` with each `factor`-pixel square averaged: the same size, but
+/// with a quarter (2) or a sixteenth (4) of the detail, which compresses
+/// that much smaller. A factor of 1 leaves them as they are.
+fn soften(pixels: &Pixels, factor: u32) -> Pixels {
+    if factor <= 1 {
+        return Pixels { data: pixels.data.clone(), ..*pixels };
+    }
+    let bytes = if pixels.alpha { 4 } else { 3 };
+    let (width, height) = (pixels.width as usize, pixels.height as usize);
+    let f = factor as usize;
+    let mut data = vec![0u8; pixels.data.len()];
+    for top in (0..height).step_by(f) {
+        let bottom = (top + f).min(height);
+        for left in (0..width).step_by(f) {
+            let right = (left + f).min(width);
+            let mut sum = [0u32; 4];
+            for y in top..bottom {
+                for x in left..right {
+                    let at = (y * width + x) * bytes;
+                    for (s, &v) in sum.iter_mut().zip(&pixels.data[at..at + bytes]) {
+                        *s += v as u32;
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            let mean: Vec<u8> = sum[..bytes].iter().map(|s| ((s + count / 2) / count) as u8).collect();
+            for y in top..bottom {
+                for x in left..right {
+                    let at = (y * width + x) * bytes;
+                    data[at..at + bytes].copy_from_slice(&mean);
+                }
+            }
+        }
+    }
+    Pixels { data, ..*pixels }
 }
 
 /// Raw pixels, zlib-compressed for the terminal (`o=z`).
@@ -1278,6 +1477,56 @@ pub(crate) mod tests {
                 assert!(!String::from_utf8_lossy(&out).contains("a=T"), "sent rows the terminal had: {sent:?}");
             }
         }
+    }
+
+    #[test]
+    fn softened_to_fit_then_sharpened() {
+        // 4 columns and 30 rows of 4x4 cells; a budget of a byte softens
+        // everything sent, whole frames and strips.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let frame = |scrolled: u32| frame(width, height, |x, y| ((y + scrolled) * 13 % 256 + x * 7) as u8);
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        layers.set_budget(Some(1));
+        for scrolled in [0, 9, 30] {
+            let new = frame(scrolled);
+            let mut out = Vec::new();
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+            screen.feed(&out, cell);
+            assert!(screen.page(2, cell, width, height) != new.data, "nothing softened at {scrolled}");
+            assert!(layers.soft());
+            nothing_left_behind(&layers, &screen);
+        }
+        // Sharpened a band at a time, the screen ends as the frame.
+        let new = frame(30);
+        for _ in 0..30 {
+            let mut out = Vec::new();
+            if layers.sharpen(&mut out, (width * 16) as u64).is_none() {
+                break;
+            }
+            screen.feed(&out, cell);
+            nothing_left_behind(&layers, &screen);
+        }
+        assert!(!layers.soft());
+        assert!(screen.page(2, cell, width, height) == new.data);
+        // Scrolled back with no budget, softened rows aren't placed again
+        // as if they were the page's.
+        layers.set_budget(None);
+        let new = frame(9);
+        let mut out = Vec::new();
+        layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+        screen.feed(&out, cell);
+        assert!(screen.page(2, cell, width, height) == new.data);
+    }
+
+    #[test]
+    fn soften_averages_squares() {
+        let pixels = frame(4, 2, |x, _| (x * 10) as u8);
+        assert_eq!(soften(&pixels, 2).data, frame(4, 2, |x, _| if x < 2 { 5 } else { 25 }).data);
+        assert_eq!(soften(&pixels, 1).data, pixels.data);
+        // Squares cut short by the edge average what they have.
+        let odd = frame(3, 1, |x, _| (x * 10) as u8);
+        assert_eq!(soften(&odd, 2).data, frame(3, 1, |x, _| if x < 2 { 5 } else { 20 }).data);
     }
 
     /// Check that the terminal holds exactly the images and placements

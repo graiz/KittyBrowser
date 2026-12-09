@@ -66,6 +66,26 @@ impl PageImage {
         }
     }
 
+    /// Keep a draw through the pty to about `budget` bytes (see
+    /// `Layers::set_budget`).
+    pub fn set_budget(&mut self, budget: Option<usize>) {
+        self.layers.set_budget(budget);
+    }
+
+    /// Whether some of the page shows softened, to be sharpened.
+    pub fn soft(&self) -> bool {
+        self.on_screen == Some(Drawer::Layers) && self.layers.soft()
+    }
+
+    /// Send the page's own pixels where they show softened, up to about
+    /// `max_area` pixels' worth. Returns what was sent, to log.
+    pub fn sharpen(&mut self, out: &mut Vec<u8>, max_area: u64) -> Option<String> {
+        if self.on_screen != Some(Drawer::Layers) {
+            return None;
+        }
+        self.layers.sharpen(out, max_area).map(|strips| format!("sharpened {strips}"))
+    }
+
     /// Remove the last frame's file, should the terminal not have.
     pub fn close(&mut self) {
         if let Some(path) = self.last_file.take() {
