@@ -86,6 +86,12 @@ impl PageImage {
         self.layers.sharpen(out, max_area).map(|strips| format!("sharpened {strips}"))
     }
 
+    /// Move what shows by `shift` pixels, as the page last moved, before
+    /// Chrome's frame comes (see `Layers::predict`). Returns whether it did.
+    pub fn predict(&mut self, out: &mut Vec<u8>, shift: i64) -> bool {
+        self.on_screen == Some(Drawer::Layers) && self.layers.predict(out, shift)
+    }
+
     /// Remove the last frame's file, should the terminal not have.
     pub fn close(&mut self) {
         if let Some(path) = self.last_file.take() {

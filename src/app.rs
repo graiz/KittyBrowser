@@ -353,6 +353,12 @@ const TICK: Duration = Duration::from_millis(100);
 const GLIDE_STEP: Duration = Duration::from_millis(8);
 /// Presses this close in time and place count as a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Steps are moved ahead of Chrome's frame while it showed the page
+/// scrolling that way this recently.
+const PREDICT_WITHIN: Duration = Duration::from_millis(400);
+/// What was moved ahead of Chrome's frame is put right by drawing the last
+/// frame again, if no new one has come in this long (the page didn't move).
+const PREDICT_CHECK: Duration = Duration::from_millis(150);
 /// How long the page is left alone before what was softened to fit a slow
 /// link is sharpened.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -552,6 +558,17 @@ struct App {
     link: crate::link::Link,
     /// How many bytes the last frame took to draw, to pace a slow link.
     frame_bytes: usize,
+    /// When Chrome's frames last showed the page scrolling, and which way
+    /// (1 down, -1 up).
+    scrolled: Option<(Instant, f64)>,
+    /// Device pixels the glide has sent that `predict` hasn't yet moved.
+    predict_carry: f64,
+    /// Where the page shows scrolled to, in CSS pixels, when it was moved
+    /// ahead of Chrome's frames.
+    predicted_to: Option<f64>,
+    /// When what shows was last moved ahead of Chrome's frame, if no frame
+    /// has been drawn since.
+    predicted_at: Option<Instant>,
     /// When the last frame, or sharpening, was drawn.
     last_drawn: Instant,
     /// When Chrome was last told it may send another frame.
@@ -803,6 +820,10 @@ fn browse(
         drawn_mark: 0,
         link: crate::link::Link::default(),
         frame_bytes: 0,
+        scrolled: None,
+        predict_carry: 0.0,
+        predicted_to: None,
+        predicted_at: None,
         last_drawn: Instant::now(),
         last_ack: Instant::now(),
         buttons: 0,
@@ -892,6 +913,9 @@ fn browse(
         // frame once the terminal has answered for the last (see `link`).
         if app.drawable(Instant::now()) {
             wait = Duration::ZERO;
+        }
+        if let Some(at) = app.predicted_at {
+            wait = wait.min(PREDICT_CHECK.saturating_sub(at.elapsed()));
         }
         if let Some(due) = app.link.next_due() {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
@@ -1161,6 +1185,10 @@ fn browse(
                             // frame again is nothing to draw.
                             if fits && app.frame.as_deref() != Some(png.as_str()) {
                                 app.frame = Some(png);
+                                let moved = app.chrome.frame_scroll().1 - app.frame_scroll.1;
+                                if moved != 0.0 {
+                                    app.scrolled = Some((Instant::now(), moved.signum()));
+                                }
                                 app.frame_scroll = app.chrome.frame_scroll();
                                 app.frame_at = Instant::now();
                                 app.text_scroll = None;
@@ -1288,6 +1316,10 @@ fn browse(
         // latest frame, not every frame that came meanwhile.
         app.undrawn.frame |= new_frame;
         app.undrawn.other |= redraw;
+        if app.predicted_at.is_some_and(|at| at.elapsed() >= PREDICT_CHECK) {
+            app.predicted_at = None;
+            app.undrawn.frame = true;
+        }
         if app.sharpen_due(Instant::now()) {
             app.sharpen();
         } else if app.drawable(Instant::now()) {
@@ -2022,7 +2054,25 @@ impl App {
                 }
                 (None, None) => {
                     self.page.set_budget(self.link.budget());
-                    self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2)
+                    let drawn = self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2);
+                    // A frame from before the steps already moved ahead of
+                    // it would take the page back: moved ahead again in the
+                    // same update, it doesn't.
+                    let scroll = self.frame_scroll.1;
+                    let scrolling = self.predicted_at.is_some_and(|at| at.elapsed() < PREDICT_CHECK);
+                    let way = self.scrolled.map_or(0.0, |(_, way)| way);
+                    self.predict_carry = 0.0;
+                    self.predicted_to = match self.predicted_to {
+                        Some(to) if scrolling && (to - scroll) * way >= 1.0 => {
+                            let shift = ((to - scroll) * self.page_scale()).round() as i64;
+                            self.page.predict(&mut out, shift).then(|| {
+                                crate::trace::event("predicted", format_args!("scroll {to:.1}"));
+                                to
+                            })
+                        }
+                        _ => None,
+                    };
+                    drawn
                 }
             };
             crate::trace::event("draw", format_args!("{:.1}ms\t{drawn}", start.elapsed().as_secs_f64() * 1000.0));
@@ -2943,6 +2993,36 @@ impl App {
             let WheelAt { x, y, modifiers } = self.glide_at;
             crate::trace::event("send", format_args!("0\t{step:.1}"));
             self.chrome.wheel(x, y, 0.0, step, modifiers);
+            self.predict(step);
+        }
+    }
+
+    /// Move what shows by a glide `step` (CSS pixels) at once, without
+    /// waiting for Chrome's frame, while the page is seen to scroll that
+    /// way: what comes into view is blank until the frame comes, about
+    /// Chrome's 20 to 50 ms later. Not when the page last stood still or
+    /// went the other way (at its end, or a box that scrolls inside it).
+    fn predict(&mut self, step: f64) {
+        let towards = self.scrolled.is_some_and(|(at, way)| at.elapsed() < PREDICT_WITHIN && way == step.signum());
+        if !towards || self.ascii.is_some() || self.sixel.is_some() || self.fixed.is_some() || self.zoom != 1.0 {
+            self.predict_carry = 0.0;
+            return;
+        }
+        self.predict_carry += step * self.page_scale();
+        let shift = self.predict_carry.trunc();
+        if shift == 0.0 || !self.link.ready(Instant::now()) {
+            return;
+        }
+        let mut out = b"\x1b[?2026h".to_vec();
+        if self.page.predict(&mut out, shift as i64) {
+            self.predict_carry -= shift;
+            out.extend_from_slice(b"\x1b[?2026l");
+            term::write(&out);
+            self.predicted_at = Some(Instant::now());
+            let to = self.predicted_to.unwrap_or(self.frame_scroll.1) + shift / self.page_scale();
+            self.predicted_to = Some(to);
+            crate::trace::event("predicted", format_args!("scroll {to:.1}"));
+            crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
         }
     }
 

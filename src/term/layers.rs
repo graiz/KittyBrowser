@@ -169,6 +169,9 @@ pub enum Why {
 struct Shown {
     pixels: Pixels,
     hashes: Vec<u64>,
+    /// Where what shows isn't known, having been uncovered by `predict`:
+    /// it differs from any frame, and `pixels` there are blank.
+    unknown: Vec<Rect>,
 }
 
 #[derive(Default)]
@@ -197,6 +200,9 @@ pub struct Layers {
     budget: Option<usize>,
     /// Where the last frame was drawn, for `sharpen`.
     page: Option<Page>,
+    /// How the page last moved: which parts scrolled and which stayed (a
+    /// sticky header), for `predict`.
+    moving: Option<Vec<Region>>,
 }
 
 /// An image the terminal holds, placed or not, and what is in it. Once a
@@ -257,6 +263,9 @@ impl Layers {
     /// Returns how many strips went, or None if nothing showed softened.
     pub fn sharpen(&mut self, out: &mut Vec<u8>, max_area: u64) -> Option<usize> {
         let page = self.page?;
+        if self.shown.as_ref().is_some_and(|shown| !shown.unknown.is_empty()) {
+            return None;
+        }
         let shown = self.shown.take()?;
         let rows = soft_rows(&self.placements, &self.held, shown.pixels.width, page);
         let Some(first) = rows.iter().position(|&soft| soft) else {
@@ -295,9 +304,77 @@ impl Layers {
         Some(sent)
     }
 
+    /// Move what shows by `shift` pixels (up if positive), as the page last
+    /// moved: the parts that scrolled then scroll, what stayed stays. Only
+    /// placements change, so it costs a few bytes; what comes into view is
+    /// left blank, and the next frame fills it in, and puts right any part
+    /// that didn't move so. Returns whether anything moved: not if nothing
+    /// has been seen to scroll yet. Whether the page will move at all (it
+    /// may be at its end) is the caller's to judge.
+    pub fn predict(&mut self, out: &mut Vec<u8>, shift: i64) -> bool {
+        let (Some(page), Some(template)) = (self.page, self.moving.as_ref()) else { return false };
+        if shift == 0 {
+            return false;
+        }
+        let regions: Vec<Region> =
+            template.iter().map(|r| Region { shift: if r.shift == 0 { 0 } else { shift }, ..r.clone() }).collect();
+        let Some(old) = self.shown.take() else { return false };
+        if self.patch(out, &old.pixels, &regions, &[], None, page).is_err() {
+            self.shown = Some(old);
+            return false;
+        }
+        // What the screen shows now: the old frame moved, and blanks.
+        let bytes = if old.pixels.alpha { 4 } else { 3 };
+        let (width, height) = (old.pixels.width, old.pixels.height);
+        let stride = width as usize * bytes;
+        let mut pixels = Pixels { data: vec![0; old.pixels.data.len()], ..old.pixels };
+        let mut unknown: Vec<Rect> = Vec::new();
+        for region in &regions {
+            let (left, right) = (region.x.start as usize * bytes, region.x.end as usize * bytes);
+            for y in region.y.clone() {
+                let from = y as i64 + region.shift;
+                let known = (0..height as i64).contains(&from)
+                    && !old.unknown.iter().any(|r| {
+                        (r.y..r.y + r.height).contains(&(from as u32))
+                            && r.x < region.x.end
+                            && region.x.start < r.x + r.width
+                    });
+                if known {
+                    let from = from as usize * stride;
+                    pixels.data[y as usize * stride..][left..right]
+                        .copy_from_slice(&old.pixels.data[from..][left..right]);
+                    continue;
+                }
+                match unknown.last_mut() {
+                    Some(r) if r.x == region.x.start && r.y + r.height == y && r.width == region.x.end - r.x => {
+                        r.height += 1
+                    }
+                    _ => unknown.push(Rect { x: region.x.start, y, width: region.x.end - region.x.start, height: 1 }),
+                }
+            }
+        }
+        let mut hashes = column_hashes(&pixels, page.cell.0);
+        // Unknown cells match nothing, so nothing is taken to have moved
+        // from them.
+        let columns = hashes.len() / height.max(1) as usize;
+        for rect in &unknown {
+            let first = (rect.x / page.cell.0) as usize;
+            let last = ((rect.x + rect.width).div_ceil(page.cell.0) as usize).min(columns);
+            for c in first..last {
+                for y in rect.y..rect.y + rect.height {
+                    hashes[c * height as usize + y as usize] = mix(self.clock ^ 0x5eed, (c as u64) << 32 | y as u64);
+                }
+            }
+        }
+        self.spare = old.pixels.data;
+        self.shown = Some(Shown { pixels, hashes, unknown });
+        true
+    }
+
     /// The screen was cleared of images: the next draw sends the whole frame.
     pub fn forget(&mut self) {
         self.shown = None;
+        self.moving = None;
         self.placements.clear();
         self.held.clear();
     }
@@ -336,9 +413,12 @@ impl Layers {
             None => Sent::Whole(Why::First),
             Some(old) => {
                 let regions = find_regions(&old.hashes, &hashes, new.height as usize, cell.0, new.width);
+                if regions.iter().any(|region| region.shift != 0) {
+                    self.moving = Some(regions.clone());
+                }
                 let mut strips = Vec::new();
                 for region in &regions {
-                    strips.extend(changed(&old.pixels, &new, region));
+                    strips.extend(changed(&old.pixels, &new, region, &old.unknown));
                 }
                 let strips = merge(strips);
                 let mut result = self.patch(out, &new, &regions, &strips, None, page);
@@ -361,7 +441,7 @@ impl Layers {
         if let Sent::Whole(_) = sent {
             self.whole(out, png_base64, &new, page);
         }
-        self.shown = Some(Shown { pixels: new, hashes });
+        self.shown = Some(Shown { pixels: new, hashes, unknown: Vec::new() });
         if let Some(old) = old {
             self.spare = old.pixels.data;
         }
@@ -1123,7 +1203,7 @@ fn bands(region: Region, old: &[u64], new: &[u64], height: usize, column: u32) -
 /// The rectangles of `new` in `region` that differ from `old` moved as the
 /// region says, top to bottom. Rows with nothing in `old` to come from
 /// differ.
-fn changed(old: &Pixels, new: &Pixels, region: &Region) -> Vec<Rect> {
+fn changed(old: &Pixels, new: &Pixels, region: &Region, unknown: &[Rect]) -> Vec<Rect> {
     let bytes = if new.alpha { 4 } else { 3 };
     let stride = new.width as usize * bytes;
     let (left, right) = (region.x.start as usize * bytes, region.x.end as usize * bytes);
@@ -1133,7 +1213,12 @@ fn changed(old: &Pixels, new: &Pixels, region: &Region) -> Vec<Rect> {
     for y in region.y.clone() {
         let row = &new.data[y as usize * stride..][left..right];
         let from = y as i64 + region.shift;
-        let span = if (0..old.height as i64).contains(&from) {
+        let known = |from: u32| {
+            !unknown
+                .iter()
+                .any(|r| (r.y..r.y + r.height).contains(&from) && r.x < region.x.end && region.x.start < r.x + r.width)
+        };
+        let span = if (0..old.height as i64).contains(&from) && known(from as u32) {
             let before = &old.data[from as usize * stride..][left..right];
             // Most rows are the same, and comparing them whole is quickest.
             (row != before).then(|| row.iter().zip(before).position(|(a, b)| a != b).unwrap_or(0)).map(|first| {
@@ -1268,8 +1353,8 @@ pub(crate) mod tests {
     #[test]
     fn sends_the_exposed_rows_and_what_did_not_move() {
         let (old, mut new) = (page(10), page(17));
-        assert_eq!(changed(&old, &new, &whole_page(7)[0]), vec![Rect { x: 0, y: 33, width: 8, height: 7 }]);
-        assert_eq!(changed(&new, &old, &whole_page(-7)[0]), vec![Rect { x: 0, y: 0, width: 8, height: 7 }]);
+        assert_eq!(changed(&old, &new, &whole_page(7)[0], &[]), vec![Rect { x: 0, y: 33, width: 8, height: 7 }]);
+        assert_eq!(changed(&new, &old, &whole_page(-7)[0], &[]), vec![Rect { x: 0, y: 0, width: 8, height: 7 }]);
         // A sticky header, two rows tall, stays put; one pixel changes in
         // row 20, close enough to the exposed rows to go with them.
         for y in 0..2 {
@@ -1277,7 +1362,7 @@ pub(crate) mod tests {
         }
         new.data[20 * 24 + 3 * 3] ^= 1;
         assert_eq!(
-            changed(&old, &new, &whole_page(7)[0]),
+            changed(&old, &new, &whole_page(7)[0], &[]),
             vec![Rect { x: 0, y: 0, width: 8, height: 2 }, Rect { x: 0, y: 20, width: 8, height: 20 }]
         );
     }
@@ -1286,9 +1371,9 @@ pub(crate) mod tests {
     fn sends_one_changed_pixel() {
         let (old, mut new) = (page(10), page(10));
         new.data[20 * 24 + 3 * 3 + 2] ^= 1;
-        assert_eq!(changed(&old, &new, &whole_page(0)[0]), vec![Rect { x: 3, y: 20, width: 1, height: 1 }]);
-        assert_eq!(changed(&old, &new, &Region::columns(4..8, 0, 40)), vec![]);
-        assert!(changed(&old, &old, &whole_page(0)[0]).is_empty());
+        assert_eq!(changed(&old, &new, &whole_page(0)[0], &[]), vec![Rect { x: 3, y: 20, width: 1, height: 1 }]);
+        assert_eq!(changed(&old, &new, &Region::columns(4..8, 0, 40), &[]), vec![]);
+        assert!(changed(&old, &old, &whole_page(0)[0], &[]).is_empty());
     }
 
     #[test]
@@ -1547,6 +1632,65 @@ pub(crate) mod tests {
             assert!(!text.contains("\x1b[2;1H\x1b_Ga=T") && !text.contains("\x1b[3;1H\x1b_Ga=T"), "{text:?}");
             nothing_left_behind(&layers, &screen);
         }
+    }
+
+    #[test]
+    fn predicted_then_put_right() {
+        // A sticky header 8 pixels tall over a page that scrolls.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let frame = |scrolled: u32| {
+            frame(width, height, |x, y| match y {
+                0..8 => 200 + x as u8,
+                _ => ((y + scrolled) * 13 % 256 + x * 3) as u8,
+            })
+        };
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        let draw = |layers: &mut Layers, screen: &mut Screen, scrolled| {
+            let new = frame(scrolled);
+            let mut out = Vec::new();
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+            screen.feed(&out, cell);
+            assert!(screen.page(2, cell, width, height) == new.data, "at {scrolled}");
+        };
+        draw(&mut layers, &mut screen, 0);
+        let mut out = Vec::new();
+        // Nothing has moved yet: nothing to go on.
+        assert!(!layers.predict(&mut out, 6));
+        draw(&mut layers, &mut screen, 6);
+        // Up 6 more: the page moves, the header stays, and the rows that
+        // come into view are blank until the frame comes.
+        assert!(layers.predict(&mut out, 6));
+        screen.feed(&out, cell);
+        let shown = layers.shown.as_ref().unwrap();
+        assert_eq!(shown.unknown, vec![Rect { x: 0, y: 114, width: 16, height: 6 }]);
+        let on_screen = screen.page(2, cell, width, height);
+        let expected = frame(12);
+        let rows_match = |y: usize| on_screen[y * 48..][..48] == expected.data[y * 48..][..48];
+        assert!((0..114).all(rows_match), "the page didn't move as predicted");
+        assert!(on_screen == shown.pixels.data);
+        nothing_left_behind(&layers, &screen);
+        // The frame comes, as predicted: only the blank rows are sent.
+        let mut out = Vec::new();
+        let new = frame(12);
+        assert_eq!(
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2),
+            Some(Sent::Strips { shift: 0, strips: 1 })
+        );
+        screen.feed(&out, cell);
+        assert!(screen.page(2, cell, width, height) == new.data);
+        // Predicted twice, but the page moved less, then not at all: the
+        // frames put it right.
+        let mut out = Vec::new();
+        assert!(layers.predict(&mut out, 4));
+        assert!(layers.predict(&mut out, 4));
+        screen.feed(&out, cell);
+        draw(&mut layers, &mut screen, 15);
+        let mut out = Vec::new();
+        assert!(layers.predict(&mut out, 4));
+        screen.feed(&out, cell);
+        draw(&mut layers, &mut screen, 15);
+        nothing_left_behind(&layers, &screen);
     }
 
     #[test]
