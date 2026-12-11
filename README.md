@@ -25,7 +25,9 @@ at the same page.**
   clicks through a flow, checks for errors, tries a phone width, or reads
   documentation, in a pane right beside its own.
 - **Your sign-ins stay.** kb keeps its own profile, so you sign in to a site
-  once, and you can take over with the mouse at any time.
+  once, and you can take over with the mouse at any time. Passkeys and
+  security keys don't work in kb: sign in with a password or another way,
+  once.
 
 ## Install
 

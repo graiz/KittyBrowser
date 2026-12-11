@@ -20,7 +20,9 @@ work as well as to do it.
   included. Only the first kb running has it; one opened beside it starts
   fresh, so to use their sign-ins, reuse their kb if they say so, or ask them
   to close it. A kb the user named (`kb --name work`) always has its own
-  profile; reach it with `-i work` when they say to.
+  profile; reach it with `-i work` when they say to. Passkeys and security
+  keys don't work in kb: it turns them down at once, and the click or open
+  says so. Choose "Try another way" (or the site's like) to sign in.
 - **Sites work as in any browser,** including ones some extensions don't
   support, such as Reddit or LinkedIn. kb gets around nothing: a site's terms
   apply, and you act for the user, at a person's pace.
