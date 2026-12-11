@@ -9,6 +9,12 @@ Notable changes to kb. The format follows
 - The logo, and the light that circles it while the first page loads, are
   drawn in sixel too: in Windows Terminal, where there was only a black
   pane until the page came.
+- A page that asks for a passkey or security key (Google's 2-Step
+  Verification, for one) no longer stalls: kb can't show Chrome's passkey
+  prompt, so it turns the request down at once and the site offers its
+  other ways to sign in. Before, the request waited unanswered and the
+  page took no clicks, not even on "Try another way". A box over the
+  page says so, and for agents the click or open that set it off reports it.
 
 ## 0.4.0 — 2026-12-07
 

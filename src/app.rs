@@ -42,6 +42,9 @@ pub struct Options {
 
 /// How long a note in the bar stays.
 const NOTICE: Duration = Duration::from_millis(2500);
+/// How long the word that a passkey was turned down stays over the page.
+/// It needs no answer, and an agent driving kb shouldn't wait on one.
+const PASSKEY_SHOWN: Duration = Duration::from_secs(10);
 /// How old the shadow's copy of the page may get while the page moves
 /// under a box: its colour, darkened, changes too little to see sooner.
 const SHADE_AGE: Duration = Duration::from_millis(500);
@@ -547,6 +550,8 @@ struct App {
     bindings: Bindings,
     /// A note shown at the right of the bar for a moment: "Copied", ...
     notice: Option<(String, Instant)>,
+    /// When the passkey box went up, to take it down after PASSKEY_SHOWN.
+    passkey_shown: Option<Instant>,
     /// The request for the pointer shape under the mouse, and where to ask
     /// next once it is answered.
     pointer_request: Option<u64>,
@@ -784,6 +789,7 @@ fn browse(
         last_press: None,
         bindings: Bindings::load(crate::data_dir().ok().map(|dir| dir.join("keys"))),
         notice: None,
+        passkey_shown: None,
         pointer_request: None,
         hover_cell: (0, 0),
         tip: None,
@@ -1155,6 +1161,10 @@ fn browse(
                             app.copy(&text);
                             redraw = true;
                         }
+                        Some(PageEvent::Passkey) => {
+                            app.passkey_refused();
+                            redraw = true;
+                        }
                         None => {}
                     }
                 }
@@ -1192,6 +1202,25 @@ fn browse(
             if app.notice.as_ref().is_some_and(|(_, at)| at.elapsed() >= NOTICE) {
                 app.notice = None;
                 redraw = true;
+            }
+            if let Some(at) = app.passkey_shown {
+                let passkey = app.dialog.as_mut().filter(|dialog| dialog.id == dialog::PASSKEY);
+                match (passkey, PASSKEY_SHOWN.checked_sub(at.elapsed())) {
+                    (Some(dialog), Some(left)) => {
+                        // Counted down by whole seconds: 10, 9, ... 1.
+                        let seconds = left.as_secs() + 1;
+                        if dialog.closes_in != Some(seconds) {
+                            dialog.closes_in = Some(seconds);
+                            redraw = true;
+                        }
+                    }
+                    (Some(_), None) => {
+                        app.dialog = None;
+                        app.passkey_shown = None;
+                        redraw = true;
+                    }
+                    (None, _) => app.passkey_shown = None,
+                }
             }
             if app.bar.driven() && app.agent_last.is_none_or(|at| at.elapsed() >= DRIVEN) {
                 app.bar.set_driven(false);
@@ -2116,8 +2145,24 @@ impl App {
         }
     }
 
+    /// Say in the pane that kb turned down the page's passkey request, for
+    /// PASSKEY_SHOWN or until dismissed. A dialog already up, the page's or
+    /// kb's, is left to be answered first; the agent's answer and the
+    /// console say it anyway.
+    fn passkey_refused(&mut self) {
+        if self.dialog.is_none() {
+            let mut dialog = Dialog::passkey(&self.url);
+            dialog.closes_in = Some(PASSKEY_SHOWN.as_secs());
+            self.dialog = Some(dialog);
+            self.passkey_shown = Some(Instant::now());
+        }
+    }
+
     fn answer_dialog(&mut self, ok: bool, typed: Option<String>) {
         let Some(dialog) = self.dialog.take() else { return };
+        if dialog.id == dialog::PASSKEY {
+            return;
+        }
         if dialog.id == dialog::QUIT {
             self.quit_clicked = ok;
             return;

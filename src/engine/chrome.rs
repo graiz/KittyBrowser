@@ -45,6 +45,8 @@ pub enum PageEvent {
     /// Another window is shown now, at this URL: one a page opened, or the
     /// one under a window that closed.
     Shown(String),
+    /// A page asked for a passkey, which kb turned down.
+    Passkey,
 }
 
 /// Run in every page before its own scripts: report what the page copies
@@ -78,6 +80,36 @@ const COPY_HOOK: &str = r#"(() => {
   if (navigator.clipboard) {
     const write = navigator.clipboard.writeText.bind(navigator.clipboard);
     navigator.clipboard.writeText = text => { send(String(text)); return write(text).catch(() => {}); };
+  }
+})()"#;
+
+/// Run in every page before its own scripts: turn down passkeys and
+/// security keys at once. Chrome is headless, so its passkey sheet has
+/// nowhere to show; the request would wait unanswered, and while it waits
+/// the page gets no mouse events, so even a "Try another way" link under
+/// it can't be clicked. Refused, as when the user cancels the sheet, a
+/// site offers its other ways to sign in. Saying no platform passkey is
+/// available keeps most sites from asking at all. Conditional requests
+/// (passkeys offered in a login field's autofill) wait without blocking
+/// anything, so they are left alone. Each refusal is reported through the
+/// `__kbPasskey` binding, so kb can say why sign-in went another way.
+const PASSKEY_HOOK: &str = r#"(() => {
+  if (window.__kbPasskeyHooked || !navigator.credentials) return;
+  window.__kbPasskeyHooked = true;
+  const refuse = () => {
+    try { __kbPasskey(''); } catch (e) {}
+    return Promise.reject(new DOMException('kb cannot show passkey prompts', 'NotAllowedError'));
+  };
+  for (const name of ['get', 'create']) {
+    const original = navigator.credentials[name];
+    if (typeof original !== 'function') continue;
+    navigator.credentials[name] = function (options) {
+      if (options && options.publicKey && options.mediation !== 'conditional') return refuse();
+      return original.apply(this, arguments);
+    };
+  }
+  if (window.PublicKeyCredential) {
+    PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false);
   }
 })()"#;
 
@@ -723,10 +755,12 @@ impl Chrome {
         // Without this the page believes it is in the background: no caret, no focus styles.
         settings.push(("Emulation.setFocusEmulationEnabled", json!({"enabled": true})));
         settings.push(("Runtime.addBinding", json!({"name": "__kbCopy"})));
+        settings.push(("Runtime.addBinding", json!({"name": "__kbPasskey"})));
         // Chrome is headless, so a file chooser has nowhere to show: kb
         // answers it for `upload`, or says that one opened.
         settings.push(("Page.setInterceptFileChooserDialog", json!({"enabled": true})));
         settings.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": COPY_HOOK})));
+        settings.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": PASSKEY_HOOK})));
         for (method, params) in &settings {
             call(tx, rx, method, params.clone(), s)?;
         }
@@ -852,6 +886,7 @@ impl Chrome {
             "Runtime.bindingCalled" if params["name"] == "__kbCopy" => {
                 Some(PageEvent::Copy(params["payload"].as_str()?.to_owned()))
             }
+            "Runtime.bindingCalled" if params["name"] == "__kbPasskey" => Some(PageEvent::Passkey),
             "Page.screencastFrame" => {
                 // Chrome stops sending frames until each one is acknowledged.
                 let metadata = &params["metadata"];

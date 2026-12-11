@@ -61,16 +61,20 @@ pub struct Dialog {
     rect: Option<Rect>,
     buttons: Vec<(usize, std::ops::Range<usize>, bool)>,
     field_at: Option<(usize, usize)>,
+    /// For a box that closes by itself: the seconds left, shown in its hint.
+    pub closes_in: Option<u64>,
 }
 
-/// The ids of kb's own questions, which no page asks: whether to quit, and
-/// whether to draw in kitty graphics where they may not fully work.
+/// The ids of kb's own questions, which no page asks: whether to quit,
+/// whether to draw in kitty graphics where they may not fully work, and
+/// the word that a page's passkey request was turned down.
 pub const QUIT: u64 = u64::MAX;
 pub const KITTY: u64 = u64::MAX - 1;
+pub const PASSKEY: u64 = u64::MAX - 2;
 
 /// Whether a question is kb's own, not a page's.
 pub fn is_kbs(id: u64) -> bool {
-    id == QUIT || id == KITTY
+    id == QUIT || id == KITTY || id == PASSKEY
 }
 
 /// How Chrome names a page in its dialogs: "example.com says", and "This
@@ -98,7 +102,19 @@ impl Dialog {
             field
         });
         let ok = if kind == Kind::BeforeUnload { "Leave" } else { "OK" };
-        Dialog { id, kind, title, message, field, ok, on_ok: true, rect: None, buttons: Vec::new(), field_at: None }
+        Dialog {
+            id,
+            kind,
+            title,
+            message,
+            field,
+            ok,
+            on_ok: true,
+            rect: None,
+            buttons: Vec::new(),
+            field_at: None,
+            closes_in: None,
+        }
     }
 
     /// kb's own question before quitting, asked as a page's confirm is.
@@ -119,6 +135,20 @@ impl Dialog {
         dialog.ok = "Switch";
         // Enter keeps what works.
         dialog.on_ok = false;
+        dialog
+    }
+
+    /// kb's own alert that the page at `url` asked for a passkey, which kb
+    /// turned down, and what to do instead.
+    pub fn passkey(url: &str) -> Dialog {
+        let host = crate::ui::host_of(url);
+        let who = if host.is_empty() { "This page" } else { host };
+        let message = format!(
+            "{who} asked for a passkey or security key, which KittyBrowser can't use. \
+             Choose another way to sign in, such as \"Try another way\"."
+        );
+        let mut dialog = Dialog::new(PASSKEY, Kind::Alert, "", &message, "");
+        dialog.title = "Passkeys don't work here".to_owned();
         dialog
     }
 
@@ -246,7 +276,10 @@ impl Dialog {
         }
         // The button Enter presses, by name.
         let hint = match self.kind {
-            Kind::Alert => "Enter OK".to_owned(),
+            Kind::Alert => match self.closes_in {
+                Some(seconds) => format!("Enter OK · closing in {seconds}"),
+                None => "Enter OK".to_owned(),
+            },
             Kind::BeforeUnload => "Enter leaves · Esc stays".to_owned(),
             _ if self.on_ok => format!("Enter {} · Esc Cancel", self.ok),
             _ => "Enter or Esc Cancel".to_owned(),
@@ -319,6 +352,20 @@ mod tests {
         assert_eq!(alert.buttons.len(), 1);
         assert!(canvas.line(canvas.height - 4).contains("OK"));
         assert!(!canvas.line(canvas.height - 4).contains("Cancel"));
+    }
+
+    #[test]
+    fn the_passkey_alert_names_the_site_and_is_kbs_own() {
+        let mut passkey = Dialog::passkey("https://accounts.google.com/v3/signin");
+        assert!(is_kbs(passkey.id));
+        assert_eq!(passkey.kind(), Kind::Alert);
+        let (canvas, _) = passkey.layout(80, 24);
+        assert!(canvas.line(1).contains("Passkeys don't work here"));
+        assert!((0..canvas.height).any(|row| canvas.line(row).contains("accounts.google.com asked")));
+        passkey.closes_in = Some(7);
+        let (canvas, _) = passkey.layout(80, 24);
+        assert!(canvas.line(canvas.height - 4).contains("Enter OK · closing in 7"));
+        assert!(Dialog::passkey("file:///tmp/a.html").message.starts_with("This page asked"));
     }
 
     #[test]

@@ -2224,6 +2224,13 @@ impl Devtools {
                     String::new(),
                 ),
             },
+            "Runtime.bindingCalled" if params["name"] == "__kbPasskey" => self.log(
+                DIALOG,
+                "a passkey or security key request, which kb can't show, so it was turned down; \
+                 choose another way to sign in (a link such as \"Try another way\")"
+                    .to_owned(),
+                String::new(),
+            ),
             "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed" | "Target.detachedFromTarget" => {
                 self.dialog_event(message, chrome);
             }
