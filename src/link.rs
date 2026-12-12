@@ -23,10 +23,12 @@ pub const QUERY: &[u8] = b"\x1b[5n";
 /// A frame should take no longer than this to cross the link.
 const TARGET: Duration = Duration::from_millis(60);
 /// No answer to the first request in this long, and the terminal is taken
-/// not to answer at all: frames go as they did before.
+/// not to answer at all: frames go as they did before. Until a first
+/// answer, frames aren't held back for one.
 const NO_ANSWER: Duration = Duration::from_secs(3);
 /// An answer this late is taken as lost, so a dropped one can't stop
-/// drawing for good.
+/// drawing for good; two in a row, and the terminal has stopped answering
+/// (a multiplexer reattached, say).
 const LOST: Duration = Duration::from_secs(5);
 /// The least time a frame of a link's base latency takes is the quickest
 /// answer in this long.
@@ -66,6 +68,11 @@ pub struct Link {
     last: Option<Duration>,
     /// When a frame or a lone request last went.
     last_sent: Option<Instant>,
+    /// Answers still to come for requests given up as lost: they are for
+    /// no frame now waiting, and are passed over.
+    ignore: usize,
+    /// Requests given up as lost since the last answer.
+    lost: usize,
 }
 
 impl Link {
@@ -90,8 +97,13 @@ impl Link {
     /// has arrived.
     pub fn answered(&mut self, now: Instant) {
         self.answers = true;
+        self.lost = 0;
+        if self.ignore > 0 {
+            self.ignore -= 1;
+            return;
+        }
         let Some((sent, bytes)) = self.waiting.pop_front() else { return };
-        let took = now - sent;
+        let took = now.saturating_duration_since(sent);
         self.last = Some(took);
         // Small frames show the latency; a big one only bounds it.
         self.quickest.retain(|(at, _)| now - *at < BASE_WINDOW);
@@ -124,14 +136,24 @@ impl Link {
             return true;
         }
         if let Some(&(sent, _)) = self.waiting.front() {
-            if !self.answers && now - sent > NO_ANSWER {
-                self.deaf = true;
-                self.waiting.clear();
-                crate::trace::event("answer", format_args!("none: the terminal doesn't answer status requests"));
+            let waited = now.saturating_duration_since(sent);
+            if !self.answers {
+                if waited > NO_ANSWER {
+                    self.stop_asking("the terminal doesn't answer status requests");
+                }
                 return true;
             }
-            if now - sent > LOST {
-                self.waiting.pop_front();
+            if waited > LOST {
+                // What is waiting is all as good as lost: its answers, if
+                // they come, are for frames gone, not those sent next.
+                self.ignore += self.waiting.len();
+                self.waiting.clear();
+                self.lost += 1;
+                crate::trace::event("answer", format_args!("lost"));
+                if self.lost >= 2 {
+                    self.stop_asking("the terminal stopped answering status requests");
+                }
+                return true;
             }
         }
         // Frames on their way that the link clears in `TARGET`: enough to
@@ -170,6 +192,19 @@ impl Link {
         }
     }
 
+    fn stop_asking(&mut self, why: &str) {
+        self.deaf = true;
+        self.waiting.clear();
+        crate::trace::event("answer", format_args!("none: {why}"));
+    }
+
+    /// The terminal was lent to another program (an editor), which has
+    /// read or will read any answers still to come: nothing is waiting.
+    pub fn forget(&mut self) {
+        self.waiting.clear();
+        self.ignore = 0;
+    }
+
     /// When a frame waiting would be taken as lost or the terminal as
     /// deaf, to wake then.
     pub fn next_due(&self) -> Option<Instant> {
@@ -196,27 +231,73 @@ mod tests {
     #[test]
     fn waits_for_the_answer() {
         let (mut link, start) = (Link::default(), Instant::now());
-        assert!(link.ready(start));
-        assert!(link.sent(100_000, start));
-        // Rate unknown, last unknown: a second may go.
-        assert!(link.ready(start));
-        link.sent(100_000, start);
-        assert!(!link.ready(start + ms(10)));
-        link.answered(start + ms(20));
-        assert!(link.ready(start + ms(20)) || link.waiting.len() == 1);
+        link.sent(500, start);
+        link.answered(start + ms(5));
+        // Speed unknown: two may be on their way, not three.
+        assert!(link.ready(start + ms(10)));
+        assert!(link.sent(100_000, start + ms(10)));
+        assert!(link.ready(start + ms(10)));
+        link.sent(100_000, start + ms(10));
+        assert!(!link.ready(start + ms(20)));
         link.answered(start + ms(30));
-        assert!(link.ready(start + ms(30)));
+        link.answered(start + ms(40));
+        assert!(link.ready(start + ms(40)));
     }
 
     #[test]
     fn a_terminal_that_never_answers_is_left_alone() {
         let (mut link, start) = (Link::default(), Instant::now());
-        link.sent(1000, start);
-        link.sent(1000, start);
-        assert!(!link.ready(start + ms(100)));
+        // Until it first answers, frames aren't held back.
+        for n in 0..5 {
+            link.sent(1000, start + ms(n));
+            assert!(link.ready(start + ms(n + 1)));
+        }
         assert!(link.ready(start + NO_ANSWER + ms(1)));
         assert!(!link.sent(1000, start + NO_ANSWER + ms(2)));
         assert!(link.ready(start + NO_ANSWER + ms(3)));
+    }
+
+    #[test]
+    fn a_lost_answer_is_passed_over_and_two_stop_the_asking() {
+        let (mut link, start) = (Link::default(), Instant::now());
+        link.sent(500, start);
+        link.answered(start + ms(30));
+        // Two frames go; neither is answered in time.
+        link.sent(20_000, start + ms(100));
+        link.sent(20_000, start + ms(110));
+        assert!(!link.ready(start + ms(200)));
+        assert!(link.ready(start + ms(100) + LOST + ms(1)));
+        assert!(link.waiting.is_empty());
+        // Their answers come late: they aren't taken as the next frame's.
+        let at = start + ms(100) + LOST + ms(10);
+        link.sent(20_000, at);
+        link.answered(at + ms(5));
+        link.answered(at + ms(6));
+        assert_eq!(link.waiting.len(), 1);
+        link.answered(at + ms(200));
+        assert!(link.waiting.is_empty());
+        assert_eq!(link.last, Some(ms(200)));
+        // Then it stops answering: lost twice running, it isn't asked.
+        let at = at + ms(300);
+        link.sent(1000, at);
+        assert!(link.ready(at + LOST + ms(1)));
+        let at = at + LOST + ms(2);
+        link.sent(1000, at);
+        assert!(link.ready(at + LOST + ms(1)));
+        assert!(!link.sent(1000, at + LOST + ms(2)));
+    }
+
+    #[test]
+    fn lending_the_terminal_forgets_what_waits() {
+        let (mut link, start) = (Link::default(), Instant::now());
+        link.sent(500, start);
+        link.answered(start + ms(30));
+        link.sent(500, start + ms(40));
+        link.forget();
+        assert!(link.ready(start + ms(41)));
+        // An answer that comes anyway is for nothing.
+        link.answered(start + ms(50));
+        assert_eq!(link.last, Some(ms(30)));
     }
 
     #[test]

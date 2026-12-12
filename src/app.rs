@@ -240,6 +240,8 @@ fn picked(lines: &[String]) -> String {
 /// Set while an editor has the terminal, so that the input thread leaves
 /// the keys typed to it alone.
 static INPUT_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Answers to status requests the input thread has read, in all.
+static ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The page's HTML as it is now, with its doctype, for View source.
 const SOURCE: &str = "(document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '') + \
@@ -327,6 +329,9 @@ enum Msg {
     ChromeClosed,
     /// The terminal has taken the last frame drawn (see `term::reached`).
     Written,
+    /// The terminal answered a status request (see `link`), when the input
+    /// thread read it: the main loop may be busy a while before it looks.
+    Answered(Instant),
 }
 
 /// Where the wheel was turned, in page pixels, and the keys held.
@@ -558,6 +563,10 @@ struct App {
     link: crate::link::Link,
     /// How many bytes the last frame took to draw, to pace a slow link.
     frame_bytes: usize,
+    /// Status requests sent, in all (see `ANSWERS`).
+    queries: u64,
+    /// Sharpening found nothing it could send: it waits for a new frame.
+    sharpen_held: bool,
     /// When Chrome's frames last showed the page scrolling, and which way
     /// (1 down, -1 up).
     scrolled: Option<(Instant, f64)>,
@@ -723,7 +732,14 @@ fn browse(
                         if let Event::Mouse(Mouse { kind: MouseKind::Wheel(dx, dy), x, y, .. }) = &event {
                             crate::trace::event("tick", format_args!("{dx}\t{dy}\t{x},{y}\t{n} bytes"));
                         }
-                        if input.send(Msg::Term(event)).is_err() {
+                        let message = match event {
+                            Event::Status => {
+                                ANSWERS.fetch_add(1, Ordering::SeqCst);
+                                Msg::Answered(Instant::now())
+                            }
+                            event => Msg::Term(event),
+                        };
+                        if input.send(message).is_err() {
                             return;
                         }
                     }
@@ -820,6 +836,8 @@ fn browse(
         drawn_mark: 0,
         link: crate::link::Link::default(),
         frame_bytes: 0,
+        queries: 0,
+        sharpen_held: false,
         scrolled: None,
         predict_carry: 0.0,
         predicted_to: None,
@@ -1025,7 +1043,8 @@ fn browse(
                         app.chrome.insert_text(&text);
                     }
                 }
-                Msg::Term(Event::Status) => app.link.answered(Instant::now()),
+                Msg::Answered(at) => app.link.answered(at),
+                Msg::Term(Event::Status) => {}
                 Msg::Term(Event::CellSize { width, height }) => {
                     log(format_args!("terminal reports cell {width}x{height}"));
                     if app.reported_cell != Some((width, height)) {
@@ -1391,10 +1410,12 @@ impl App {
     /// page has been left alone a while, and the terminal has the rest.
     fn sharpen_due(&mut self, now: Instant) -> bool {
         if self.link.ping_due(now) && term::reached(self.drawn_mark) {
-            term::write(crate::link::QUERY);
-            self.link.sent(0, now);
+            let mut out = Vec::new();
+            self.ask(&mut out);
+            term::write(&out);
         }
         self.last_input.elapsed() >= SETTLE
+            && !self.sharpen_held
             && self.last_drawn.elapsed() >= self.link.share_gap(self.frame_bytes)
             && self.ascii.is_none()
             && self.sixel.is_none()
@@ -1408,17 +1429,28 @@ impl App {
     fn sharpen(&mut self) {
         let mut out = b"\x1b[?2026h".to_vec();
         let area = self.link.budget().map_or(u64::MAX, |budget| (budget as u64 * 4).max(200_000));
-        if let Some(sent) = self.page.sharpen(&mut out, area) {
-            crate::trace::event("sharpen", format_args!("{sent}"));
-        }
+        let Some(sent) = self.page.sharpen(&mut out, area) else {
+            // Nothing could be sharpened yet (the page moved ahead of its
+            // frame, or placements are crowded): not until the next frame.
+            self.sharpen_held = true;
+            return;
+        };
+        crate::trace::event("sharpen", format_args!("{sent}"));
         out.extend_from_slice(b"\x1b[?2026l");
-        self.frame_bytes = out.len();
         self.last_drawn = Instant::now();
-        if self.link.sent(out.len(), Instant::now()) {
-            out.extend_from_slice(crate::link::QUERY);
-        }
+        self.ask(&mut out);
         term::write(&out);
         self.drawn_mark = term::mark();
+    }
+
+    /// End `out`, a drawing, with a status request, to know when the
+    /// terminal has it (see `link`): not while the terminal is lent, whose
+    /// program would get the answer.
+    fn ask(&mut self, out: &mut Vec<u8>) {
+        if !term::lent() && self.link.sent(out.len(), Instant::now()) {
+            out.extend_from_slice(crate::link::QUERY);
+            self.queries += 1;
+        }
     }
 
     fn frame_gap(&self) -> Duration {
@@ -2097,9 +2129,10 @@ impl App {
         if frame {
             self.frame_bytes = out.len();
             self.last_drawn = Instant::now();
+            self.sharpen_held = false;
         }
-        if frame && self.link.sent(out.len(), Instant::now()) {
-            out.extend_from_slice(crate::link::QUERY);
+        if frame {
+            self.ask(&mut out);
         }
         term::write(&out);
         if frame {
@@ -2648,6 +2681,7 @@ impl App {
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
             .unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "vi" }.to_owned());
+        self.await_answers();
         INPUT_PAUSED.store(true, Ordering::SeqCst);
         term::leave();
         term::lend(true);
@@ -2691,7 +2725,19 @@ impl App {
         }
     }
 
+    /// Wait a moment for the answers to status requests still to come, so
+    /// that they reach kb rather than the program the terminal is lent to,
+    /// as keys it didn't type.
+    fn await_answers(&mut self) {
+        let start = Instant::now();
+        while ANSWERS.load(Ordering::SeqCst) < self.queries && start.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.link.forget();
+    }
+
     fn take_terminal_back(&mut self) {
+        self.link.forget();
         term::lend(false);
         let _ = term::enter();
         INPUT_PAUSED.store(false, Ordering::SeqCst);
