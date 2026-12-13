@@ -103,8 +103,11 @@ impl Placement {
         let (shift, page) = (region.shift, self.on_page());
         let left = page.x.max(region.x.start);
         let right = (page.x + page.width).min(region.x.end);
-        let top = (page.y as i64).max(shift).max(0);
-        let bottom = ((page.y + page.height) as i64).min(shift + height as i64).min(height as i64);
+        let top = (page.y as i64).max(shift).max(0).max(region.y.start as i64 + shift);
+        let bottom = ((page.y + page.height) as i64)
+            .min(shift + height as i64)
+            .min(height as i64)
+            .min(region.y.end as i64 + shift);
         if left >= right || top >= bottom {
             return None;
         }
@@ -123,12 +126,21 @@ impl Placement {
     }
 }
 
-/// Columns `x` of the page, which moved up by `shift` pixels (down if
-/// negative): row `y` of the new frame is row `y + shift` of the old.
+/// Columns `x` and rows `y` of the page, which moved up by `shift` pixels
+/// (down if negative): row `y` of the new frame is row `y + shift` of the
+/// old.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Region {
     x: std::ops::Range<u32>,
+    y: std::ops::Range<u32>,
     shift: i64,
+}
+
+impl Region {
+    /// All rows of columns `x`, on a page `height` pixels tall.
+    fn columns(x: std::ops::Range<u32>, shift: i64, height: u32) -> Region {
+        Region { x, y: 0..height, shift }
+    }
 }
 
 /// What `Layers::draw` sent.
@@ -157,6 +169,9 @@ pub enum Why {
 struct Shown {
     pixels: Pixels,
     hashes: Vec<u64>,
+    /// Where what shows isn't known, having been uncovered by `predict`:
+    /// it differs from any frame, and `pixels` there are blank.
+    unknown: Vec<Rect>,
 }
 
 #[derive(Default)]
@@ -180,6 +195,14 @@ pub struct Layers {
     files_sent: VecDeque<(u64, PathBuf)>,
     /// Draws so far, whole or not, to age the files by.
     draws: u64,
+    /// The most bytes a draw should send through the pty, when the link is
+    /// slow (see `link::Link::budget`): past it, pixels are softened.
+    budget: Option<usize>,
+    /// Where the last frame was drawn, for `sharpen`.
+    page: Option<Page>,
+    /// How the page last moved: which parts scrolled and which stayed (a
+    /// sticky header), for `predict`.
+    moving: Option<Vec<Region>>,
 }
 
 /// An image the terminal holds, placed or not, and what is in it. Once a
@@ -192,6 +215,9 @@ struct Held {
     pixels: Pixels,
     /// The draw it last showed in.
     used: u64,
+    /// Sent softened, to fit a slow link: its pixels are what the terminal
+    /// shows, not the page's, and `sharpen` sends the page's in its place.
+    soft: bool,
     /// Where each row that occurs once in it is, by a hash of its columns
     /// `.0` to `.0 + .1`: made when first looked in, kept for next time.
     rows: Vec<(u32, u32, Rows)>,
@@ -218,9 +244,145 @@ impl Layers {
         self.files = files;
     }
 
+    /// Keep what a draw sends through the pty to about `budget` bytes, by
+    /// softening its pixels; None sends them as they are.
+    pub fn set_budget(&mut self, budget: Option<usize>) {
+        self.budget = budget;
+    }
+
+    /// Whether some of what shows was sent softened.
+    pub fn soft(&self) -> bool {
+        self.page.is_some_and(|page| {
+            let width = self.shown.as_ref().map_or(0, |shown| shown.pixels.width);
+            soft_rows(&self.placements, &self.held, width, page).contains(&true)
+        })
+    }
+
+    /// Send the page's own pixels over what shows softened, up to about
+    /// `max_area` pixels of it, top first, in bands as wide as the page.
+    /// Returns how many strips went, or None if nothing showed softened.
+    pub fn sharpen(&mut self, out: &mut Vec<u8>, max_area: u64) -> Option<usize> {
+        let page = self.page?;
+        if self.shown.as_ref().is_some_and(|shown| !shown.unknown.is_empty()) {
+            return None;
+        }
+        let shown = self.shown.take()?;
+        let rows = soft_rows(&self.placements, &self.held, shown.pixels.width, page);
+        let Some(first) = rows.iter().position(|&soft| soft) else {
+            self.shown = Some(shown);
+            return None;
+        };
+        // From the first soft row, as many rows as `max_area` allows, but
+        // never less than one row of cells, nor half the page or more,
+        // which strips don't send (see `patch`).
+        let half = (shown.pixels.height / 2).saturating_sub(page.cell.1) as u64;
+        let tall = (max_area / shown.pixels.width.max(1) as u64).min(half).max(page.cell.1 as u64) as u32;
+        let first = first as u32 * page.cell.1;
+        let last = (first + tall).min(shown.pixels.height);
+        let mut strips = Vec::new();
+        let mut y = first;
+        while y < last {
+            let row = (y / page.cell.1) as usize;
+            let bottom = ((row as u32 + 1) * page.cell.1).min(last);
+            if rows[row] {
+                match strips.last_mut() {
+                    Some(Rect { y: top, height, .. }) if *top + *height == y => *height = bottom - *top,
+                    _ => strips.push(Rect { x: 0, y, width: shown.pixels.width, height: bottom - y }),
+                }
+            }
+            y = bottom;
+        }
+        let regions = [Region::columns(0..shown.pixels.width, 0, shown.pixels.height)];
+        let budget = self.budget.take();
+        let sent = match self.patch(out, &shown.pixels, &regions, &strips, None, page) {
+            Ok(sent) => Some(sent),
+            // Too many placements to lay strips over: on a fast link the
+            // frame goes again whole; on a slow one, that would hold up
+            // everything behind it, so what shows stays soft for now.
+            Err(_) if budget.is_none() => {
+                let data = compress(&shown.pixels.data);
+                let pixels = Pixels { data: shown.pixels.data.clone(), ..shown.pixels };
+                self.whole_raw(out, pixels, &data, false, page);
+                Some(1)
+            }
+            Err(_) => None,
+        };
+        self.budget = budget;
+        self.shown = Some(shown);
+        sent
+    }
+
+    /// Move what shows by `shift` pixels (up if positive), as the page last
+    /// moved: the parts that scrolled then scroll, what stayed stays. Only
+    /// placements change, so it costs a few bytes; what comes into view is
+    /// left blank, and the next frame fills it in, and puts right any part
+    /// that didn't move so. Returns whether anything moved: not if nothing
+    /// has been seen to scroll yet. Whether the page will move at all (it
+    /// may be at its end) is the caller's to judge.
+    pub fn predict(&mut self, out: &mut Vec<u8>, shift: i64) -> bool {
+        let (Some(page), Some(template)) = (self.page, self.moving.as_ref()) else { return false };
+        if shift == 0 {
+            return false;
+        }
+        let regions: Vec<Region> =
+            template.iter().map(|r| Region { shift: if r.shift == 0 { 0 } else { shift }, ..r.clone() }).collect();
+        let Some(old) = self.shown.take() else { return false };
+        if self.patch(out, &old.pixels, &regions, &[], None, page).is_err() {
+            self.shown = Some(old);
+            return false;
+        }
+        // What the screen shows now: the old frame moved, and blanks.
+        let bytes = if old.pixels.alpha { 4 } else { 3 };
+        let (width, height) = (old.pixels.width, old.pixels.height);
+        let stride = width as usize * bytes;
+        let mut pixels = Pixels { data: vec![0; old.pixels.data.len()], ..old.pixels };
+        let mut unknown: Vec<Rect> = Vec::new();
+        for region in &regions {
+            let (left, right) = (region.x.start as usize * bytes, region.x.end as usize * bytes);
+            for y in region.y.clone() {
+                let from = y as i64 + region.shift;
+                let known = (0..height as i64).contains(&from)
+                    && !old.unknown.iter().any(|r| {
+                        (r.y..r.y + r.height).contains(&(from as u32))
+                            && r.x < region.x.end
+                            && region.x.start < r.x + r.width
+                    });
+                if known {
+                    let from = from as usize * stride;
+                    pixels.data[y as usize * stride..][left..right]
+                        .copy_from_slice(&old.pixels.data[from..][left..right]);
+                    continue;
+                }
+                match unknown.last_mut() {
+                    Some(r) if r.x == region.x.start && r.y + r.height == y && r.width == region.x.end - r.x => {
+                        r.height += 1
+                    }
+                    _ => unknown.push(Rect { x: region.x.start, y, width: region.x.end - region.x.start, height: 1 }),
+                }
+            }
+        }
+        let mut hashes = column_hashes(&pixels, page.cell.0);
+        // Unknown cells match nothing, so nothing is taken to have moved
+        // from them.
+        let columns = hashes.len() / height.max(1) as usize;
+        for rect in &unknown {
+            let first = (rect.x / page.cell.0) as usize;
+            let last = ((rect.x + rect.width).div_ceil(page.cell.0) as usize).min(columns);
+            for c in first..last {
+                for y in rect.y..rect.y + rect.height {
+                    hashes[c * height as usize + y as usize] = mix(self.clock ^ 0x5eed, (c as u64) << 32 | y as u64);
+                }
+            }
+        }
+        self.spare = old.pixels.data;
+        self.shown = Some(Shown { pixels, hashes, unknown });
+        true
+    }
+
     /// The screen was cleared of images: the next draw sends the whole frame.
     pub fn forget(&mut self) {
         self.shown = None;
+        self.moving = None;
         self.placements.clear();
         self.held.clear();
     }
@@ -250,6 +412,7 @@ impl Layers {
         let new = crop(new, cols as u32 * cell.0, rows as u32 * cell.1, bytes)?;
         let hashes = column_hashes(&new, cell.0);
         let page = Page { top, cell, height: new.height };
+        self.page = Some(page);
 
         let old = self.shown.take().filter(|old| {
             (old.pixels.width, old.pixels.height, old.pixels.alpha) == (new.width, new.height, new.alpha)
@@ -258,9 +421,12 @@ impl Layers {
             None => Sent::Whole(Why::First),
             Some(old) => {
                 let regions = find_regions(&old.hashes, &hashes, new.height as usize, cell.0, new.width);
+                if regions.iter().any(|region| region.shift != 0) {
+                    self.moving = Some(regions.clone());
+                }
                 let mut strips = Vec::new();
                 for region in &regions {
-                    strips.extend(changed(&old.pixels, &new, region));
+                    strips.extend(changed(&old.pixels, &new, region, &old.unknown));
                 }
                 let strips = merge(strips);
                 let mut result = self.patch(out, &new, &regions, &strips, None, page);
@@ -283,7 +449,7 @@ impl Layers {
         if let Sent::Whole(_) = sent {
             self.whole(out, png_base64, &new, page);
         }
-        self.shown = Some(Shown { pixels: new, hashes });
+        self.shown = Some(Shown { pixels: new, hashes, unknown: Vec::new() });
         if let Some(old) = old {
             self.spare = old.pixels.data;
         }
@@ -293,6 +459,30 @@ impl Layers {
     /// Replace everything with the frame Chrome sent, which may be a pixel
     /// or two larger than `new` (its cropped copy): only `new`'s part shows.
     fn whole(&mut self, out: &mut Vec<u8>, png_base64: &str, new: &Pixels, page: Page) {
+        // Too big for a slow link: softened, as compressed pixels, if that
+        // is smaller than the PNG (which has row filters that raw pixels
+        // don't, so it may not be).
+        if let Some(budget) = self.budget.filter(|_| !self.files) {
+            let png = png_base64.len() / 4 * 3;
+            if png > budget {
+                let mut best: Option<(Pixels, Vec<u8>)> = None;
+                for factor in [2, 4] {
+                    let pixels = soften(new, factor);
+                    let data = compress(&pixels.data);
+                    let fits = data.len() <= budget;
+                    if best.as_ref().is_none_or(|(_, smallest)| data.len() < smallest.len()) {
+                        best = Some((pixels, data));
+                    }
+                    if fits {
+                        break;
+                    }
+                }
+                if let Some((pixels, data)) = best.filter(|(_, data)| data.len() < png) {
+                    self.whole_raw(out, pixels, &data, true, page);
+                    return;
+                }
+            }
+        }
         self.placements.clear();
         for held in self.held.drain(..) {
             delete_image(out, held.id);
@@ -313,7 +503,32 @@ impl Layers {
         }
         self.placements.push(placement);
         let pixels = Pixels { data: new.data.clone(), ..*new };
-        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new() });
+        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new(), soft: false });
+    }
+
+    /// Replace everything with `pixels`, sent as `data`, their compressed
+    /// form, through the pty; `soft` if they were softened.
+    fn whole_raw(&mut self, out: &mut Vec<u8>, pixels: Pixels, data: &[u8], soft: bool, page: Page) {
+        let new = &pixels;
+        self.placements.clear();
+        for held in self.held.drain(..) {
+            delete_image(out, held.id);
+        }
+        (self.next_image, self.next_placement, self.next_z) = (0, 0, BOTTOM_Z);
+        let placement = self.new_placement(Rect { x: 0, y: 0, width: new.width, height: new.height }, &[]);
+        page.cursor(out, &placement);
+        let keys = format!(
+            "a=T,f={},s={},v={},o=z,i={},p={},z={},C=1,q=2",
+            if new.alpha { 32 } else { 24 },
+            new.width,
+            new.height,
+            placement.image,
+            placement.id,
+            placement.z
+        );
+        transmit(out, &keys, &crate::base64::encode(data));
+        self.placements.push(placement);
+        self.held.push(Held { id: placement.image, x: 0, pixels, used: self.clock, rows: Vec::new(), soft });
     }
 
     /// Move the placements as `regions` say and lay `strips` of `new` over
@@ -418,9 +633,8 @@ impl Layers {
         // pixels go compressed.
         let files: Vec<Option<std::path::PathBuf>> =
             cuts.iter().map(|cut| self.files.then(|| write_frame(&cut.data).ok()).flatten()).collect();
-        let compressed: Vec<Vec<u8>> = match files.iter().all(Option::is_some) {
-            true => vec![Vec::new(); cuts.len()],
-            false => std::thread::scope(|scope| {
+        let squeeze = |cuts: &[Pixels]| -> Vec<Vec<u8>> {
+            std::thread::scope(|scope| {
                 let work: Vec<_> = cuts
                     .iter()
                     .zip(&files)
@@ -429,8 +643,32 @@ impl Layers {
                     })
                     .collect();
                 work.into_iter().map(|done| done.join().unwrap_or_default()).collect()
-            }),
+            })
         };
+        let (mut cuts, mut compressed) = match files.iter().all(Option::is_some) {
+            true => (cuts, vec![Vec::new(); sent.len()]),
+            false => {
+                let compressed = squeeze(&cuts);
+                (cuts, compressed)
+            }
+        };
+        // Too much for a slow link: the pixels averaged in blocks, which
+        // compress to a third or a tenth, sharpened once the page is still.
+        let mut soft = false;
+        if let Some(budget) = self.budget.filter(|_| files.iter().all(Option::is_none)) {
+            let full: Vec<Pixels> = std::mem::take(&mut cuts);
+            for factor in [2, 4] {
+                if compressed.iter().map(Vec::len).sum::<usize>() <= budget {
+                    break;
+                }
+                cuts = full.iter().map(|cut| soften(cut, factor)).collect();
+                compressed = squeeze(&cuts);
+                soft = true;
+            }
+            if cuts.is_empty() {
+                cuts = full;
+            }
+        }
         let count = sent.len();
         for (((placement, pixels), file), data) in sent.into_iter().zip(cuts).zip(files).zip(compressed) {
             page.cursor(out, placement);
@@ -451,7 +689,14 @@ impl Layers {
                     transmit(out, &keys, &crate::base64::encode(&data));
                 }
             }
-            self.held.push(Held { id: placement.image, x: placement.x, pixels, used: self.clock, rows: Vec::new() });
+            self.held.push(Held {
+                id: placement.image,
+                x: placement.x,
+                pixels,
+                used: self.clock,
+                rows: Vec::new(),
+                soft,
+            });
         }
         self.placements = next.into_iter().zip(shows).filter(|(_, shows)| *shows).map(|(p, _)| p).collect();
         self.tidy(out, new.width as u64 * new.height as u64);
@@ -518,7 +763,10 @@ impl Layers {
         let mut done = vec![false; strip.height as usize];
         let hashes: Vec<u64> = (0..strip.height).map(|y| row_hash(line(new, strip.x, strip.y + y))).collect();
         for held in self.held.iter_mut().rev() {
-            if held.pixels.alpha != new.alpha || strip.x < held.x || strip.x + strip.width > held.x + held.pixels.width
+            if held.soft
+                || held.pixels.alpha != new.alpha
+                || strip.x < held.x
+                || strip.x + strip.width > held.x + held.pixels.width
             {
                 continue;
             }
@@ -685,6 +933,35 @@ fn visible(placements: &[Placement], width: u32, page: Page) -> Vec<bool> {
     shows
 }
 
+/// Which rows of cells of a page `width` pixels wide show something sent
+/// softened: in a cell, the topmost placement that covers all of it shows;
+/// one that covers only part of it counts as showing too, which errs
+/// towards sharpening.
+fn soft_rows(placements: &[Placement], held: &[Held], width: u32, page: Page) -> Vec<bool> {
+    let (cols, rows) = (width.div_ceil(page.cell.0) as usize, page.height.div_ceil(page.cell.1) as usize);
+    let mut cells = vec![false; cols * rows];
+    let mut order: Vec<&Placement> = placements.iter().collect();
+    order.sort_by_key(|p| p.z);
+    for placement in order {
+        let soft = held.iter().any(|h| h.id == placement.image && h.soft);
+        let rect = placement.on_page();
+        let (left, top) = (rect.x / page.cell.0, rect.y / page.cell.1);
+        let (right, bottom) =
+            ((rect.x + rect.width).div_ceil(page.cell.0), (rect.y + rect.height).div_ceil(page.cell.1));
+        for row in top as usize..(bottom as usize).min(rows) {
+            for col in left as usize..(right as usize).min(cols) {
+                let whole = (col as u32 * page.cell.0 >= rect.x)
+                    && ((col as u32 + 1) * page.cell.0 <= rect.x + rect.width)
+                    && (row as u32 * page.cell.1 >= rect.y)
+                    && ((row as u32 + 1) * page.cell.1 <= rect.y + rect.height);
+                let cell = &mut cells[row * cols + col];
+                *cell = if whole { soft } else { *cell || soft };
+            }
+        }
+    }
+    cells.chunks(cols.max(1)).map(|row| row.contains(&true)).collect()
+}
+
 /// Where the page is on the screen.
 #[derive(Clone, Copy)]
 struct Page {
@@ -754,6 +1031,43 @@ fn split(strips: &[Rect], threads: usize) -> Vec<Rect> {
         }
     }
     pieces
+}
+
+/// `pixels` with each `factor`-pixel square averaged: the same size, but
+/// with a quarter (2) or a sixteenth (4) of the detail, which compresses
+/// that much smaller. A factor of 1 leaves them as they are.
+fn soften(pixels: &Pixels, factor: u32) -> Pixels {
+    if factor <= 1 {
+        return Pixels { data: pixels.data.clone(), ..*pixels };
+    }
+    let bytes = if pixels.alpha { 4 } else { 3 };
+    let (width, height) = (pixels.width as usize, pixels.height as usize);
+    let f = factor as usize;
+    let mut data = vec![0u8; pixels.data.len()];
+    for top in (0..height).step_by(f) {
+        let bottom = (top + f).min(height);
+        for left in (0..width).step_by(f) {
+            let right = (left + f).min(width);
+            let mut sum = [0u32; 4];
+            for y in top..bottom {
+                for x in left..right {
+                    let at = (y * width + x) * bytes;
+                    for (s, &v) in sum.iter_mut().zip(&pixels.data[at..at + bytes]) {
+                        *s += v as u32;
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            let mean: Vec<u8> = sum[..bytes].iter().map(|s| ((s + count / 2) / count) as u8).collect();
+            for y in top..bottom {
+                for x in left..right {
+                    let at = (y * width + x) * bytes;
+                    data[at..at + bytes].copy_from_slice(&mean);
+                }
+            }
+        }
+    }
+    Pixels { data, ..*pixels }
 }
 
 /// Raw pixels, zlib-compressed for the terminal (`o=z`).
@@ -832,7 +1146,7 @@ fn find_regions(old: &[u64], new: &[u64], height: usize, column: u32, width: u32
     // Little changed (a caret, a typed word): nothing moved worth finding,
     // and looking costs more than the rest of a frame's work.
     if old.iter().zip(new).filter(|(a, b)| a != b).count() * STILL < old.len() {
-        return vec![Region { x: 0..width, shift: 0 }];
+        return vec![Region::columns(0..width, 0, height as u32)];
     }
     let columns = old.len() / height.max(1);
     // Where each row that occurs once in its column of the old frame was,
@@ -876,26 +1190,58 @@ fn find_regions(old: &[u64], new: &[u64], height: usize, column: u32, width: u32
         let x = c as u32 * column..((c as u32 + 1) * column).min(width);
         match regions.last_mut() {
             Some(region) if region.shift == shift => region.x.end = x.end,
-            _ => regions.push(Region { x, shift }),
+            _ => regions.push(Region::columns(x, shift, height as u32)),
         }
     }
-    regions
+    regions.into_iter().flat_map(|region| bands(region, old, new, height, column)).collect()
+}
+
+/// `region` split into the band at its top and the one at its bottom that
+/// stayed where they were while the rest moved (a sticky header, a bar
+/// fixed to the bottom), and the rest. Left in the part that moves, such a
+/// band would be sent again with every step.
+fn bands(region: Region, old: &[u64], new: &[u64], height: usize, column: u32) -> Vec<Region> {
+    if region.shift == 0 {
+        return vec![region];
+    }
+    let columns = region.x.start as usize / column as usize..(region.x.end as usize).div_ceil(column as usize);
+    let still = |y: usize| columns.clone().all(|c| old[c * height + y] == new[c * height + y]);
+    // At most a third of the page each, so a page that barely moved isn't
+    // taken for one that stayed.
+    let most = height / 3;
+    let top = (0..most).take_while(|&y| still(y)).count() as u32;
+    let bottom = (0..most).take_while(|&y| still(height - 1 - y)).count() as u32;
+    let height = height as u32;
+    let mut parts = Vec::new();
+    if top > 0 {
+        parts.push(Region { x: region.x.clone(), y: 0..top, shift: 0 });
+    }
+    parts.push(Region { x: region.x.clone(), y: top..height - bottom, shift: region.shift });
+    if bottom > 0 {
+        parts.push(Region { x: region.x.clone(), y: height - bottom..height, shift: 0 });
+    }
+    parts
 }
 
 /// The rectangles of `new` in `region` that differ from `old` moved as the
 /// region says, top to bottom. Rows with nothing in `old` to come from
 /// differ.
-fn changed(old: &Pixels, new: &Pixels, region: &Region) -> Vec<Rect> {
+fn changed(old: &Pixels, new: &Pixels, region: &Region, unknown: &[Rect]) -> Vec<Rect> {
     let bytes = if new.alpha { 4 } else { 3 };
     let stride = new.width as usize * bytes;
     let (left, right) = (region.x.start as usize * bytes, region.x.end as usize * bytes);
     let mut strips: Vec<Rect> = Vec::new();
     // The strip being grown: first row, last row, and the columns it spans.
     let mut open: Option<(u32, u32, u32, u32)> = None;
-    for y in 0..new.height {
+    for y in region.y.clone() {
         let row = &new.data[y as usize * stride..][left..right];
         let from = y as i64 + region.shift;
-        let span = if (0..old.height as i64).contains(&from) {
+        let known = |from: u32| {
+            !unknown
+                .iter()
+                .any(|r| (r.y..r.y + r.height).contains(&from) && r.x < region.x.end && region.x.start < r.x + r.width)
+        };
+        let span = if (0..old.height as i64).contains(&from) && known(from as u32) {
             let before = &old.data[from as usize * stride..][left..right];
             // Most rows are the same, and comparing them whole is quickest.
             (row != before).then(|| row.iter().zip(before).position(|(a, b)| a != b).unwrap_or(0)).map(|first| {
@@ -992,7 +1338,7 @@ pub(crate) mod tests {
     }
 
     fn whole_page(shift: i64) -> Vec<Region> {
-        vec![Region { x: 0..8, shift }]
+        vec![Region::columns(0..8, shift, 40)]
     }
 
     #[test]
@@ -1023,15 +1369,15 @@ pub(crate) mod tests {
         };
         assert_eq!(
             find_regions(&at(3), &at(8), 40, 4, 18),
-            vec![Region { x: 0..4, shift: 0 }, Region { x: 4..18, shift: 5 }]
+            vec![Region::columns(0..4, 0, 40), Region::columns(4..18, 5, 40)]
         );
     }
 
     #[test]
     fn sends_the_exposed_rows_and_what_did_not_move() {
         let (old, mut new) = (page(10), page(17));
-        assert_eq!(changed(&old, &new, &whole_page(7)[0]), vec![Rect { x: 0, y: 33, width: 8, height: 7 }]);
-        assert_eq!(changed(&new, &old, &whole_page(-7)[0]), vec![Rect { x: 0, y: 0, width: 8, height: 7 }]);
+        assert_eq!(changed(&old, &new, &whole_page(7)[0], &[]), vec![Rect { x: 0, y: 33, width: 8, height: 7 }]);
+        assert_eq!(changed(&new, &old, &whole_page(-7)[0], &[]), vec![Rect { x: 0, y: 0, width: 8, height: 7 }]);
         // A sticky header, two rows tall, stays put; one pixel changes in
         // row 20, close enough to the exposed rows to go with them.
         for y in 0..2 {
@@ -1039,7 +1385,7 @@ pub(crate) mod tests {
         }
         new.data[20 * 24 + 3 * 3] ^= 1;
         assert_eq!(
-            changed(&old, &new, &whole_page(7)[0]),
+            changed(&old, &new, &whole_page(7)[0], &[]),
             vec![Rect { x: 0, y: 0, width: 8, height: 2 }, Rect { x: 0, y: 20, width: 8, height: 20 }]
         );
     }
@@ -1048,16 +1394,16 @@ pub(crate) mod tests {
     fn sends_one_changed_pixel() {
         let (old, mut new) = (page(10), page(10));
         new.data[20 * 24 + 3 * 3 + 2] ^= 1;
-        assert_eq!(changed(&old, &new, &whole_page(0)[0]), vec![Rect { x: 3, y: 20, width: 1, height: 1 }]);
-        assert_eq!(changed(&old, &new, &Region { x: 4..8, shift: 0 }), vec![]);
-        assert!(changed(&old, &old, &whole_page(0)[0]).is_empty());
+        assert_eq!(changed(&old, &new, &whole_page(0)[0], &[]), vec![Rect { x: 3, y: 20, width: 1, height: 1 }]);
+        assert_eq!(changed(&old, &new, &Region::columns(4..8, 0, 40), &[]), vec![]);
+        assert!(changed(&old, &old, &whole_page(0)[0], &[]).is_empty());
     }
 
     #[test]
     fn placements_move_and_are_cut() {
         let placement =
             Placement { image: 1, id: 1, z: 0, from: Rect { x: 2, y: 4, width: 6, height: 30 }, x: 2, y: 10 };
-        let moved = |x: std::ops::Range<u32>, shift| placement.moved(&Region { x, shift }, 40);
+        let moved = |x: std::ops::Range<u32>, shift| placement.moved(&Region::columns(x, shift, 40), 40);
         assert_eq!(moved(0..8, 0), Some(placement));
         // Up 15: its top 5 rows go off the page.
         assert_eq!(
@@ -1278,6 +1624,190 @@ pub(crate) mod tests {
                 assert!(!String::from_utf8_lossy(&out).contains("a=T"), "sent rows the terminal had: {sent:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_sticky_header_stays_put() {
+        // A header 8 pixels tall that stays while the page under it
+        // scrolls: only the rows that come into view are sent.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let frame = |scrolled: u32| {
+            frame(width, height, |x, y| match y {
+                0..8 => 200 + x as u8,
+                _ => ((y + scrolled) * 13 % 256 + x * 3) as u8,
+            })
+        };
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        let mut out = Vec::new();
+        layers.draw(&mut out, &encode(&frame(0)), cols, rows, cell, 2).unwrap();
+        screen.feed(&out, cell);
+        for (before, scrolled) in [(0, 5), (5, 10), (10, 17)] {
+            let new = frame(scrolled);
+            let mut out = Vec::new();
+            let sent = layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+            screen.feed(&out, cell);
+            assert!(screen.page(2, cell, width, height) == new.data, "{sent:?}");
+            assert_eq!(sent, Sent::Strips { shift: scrolled as i64 - before, strips: 1 });
+            // The one strip is at the bottom: rows 2 and 3 of the screen
+            // (the header) get nothing new.
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains("\x1b[2;1H\x1b_Ga=T") && !text.contains("\x1b[3;1H\x1b_Ga=T"), "{text:?}");
+            nothing_left_behind(&layers, &screen);
+        }
+    }
+
+    #[test]
+    fn predicted_then_put_right() {
+        // A sticky header 8 pixels tall over a page that scrolls.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let frame = |scrolled: u32| {
+            frame(width, height, |x, y| match y {
+                0..8 => 200 + x as u8,
+                _ => ((y + scrolled) * 13 % 256 + x * 3) as u8,
+            })
+        };
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        let draw = |layers: &mut Layers, screen: &mut Screen, scrolled| {
+            let new = frame(scrolled);
+            let mut out = Vec::new();
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+            screen.feed(&out, cell);
+            assert!(screen.page(2, cell, width, height) == new.data, "at {scrolled}");
+        };
+        draw(&mut layers, &mut screen, 0);
+        let mut out = Vec::new();
+        // Nothing has moved yet: nothing to go on.
+        assert!(!layers.predict(&mut out, 6));
+        draw(&mut layers, &mut screen, 6);
+        // Up 6 more: the page moves, the header stays, and the rows that
+        // come into view are blank until the frame comes.
+        assert!(layers.predict(&mut out, 6));
+        screen.feed(&out, cell);
+        let shown = layers.shown.as_ref().unwrap();
+        assert_eq!(shown.unknown, vec![Rect { x: 0, y: 114, width: 16, height: 6 }]);
+        let on_screen = screen.page(2, cell, width, height);
+        let expected = frame(12);
+        let rows_match = |y: usize| on_screen[y * 48..][..48] == expected.data[y * 48..][..48];
+        assert!((0..114).all(rows_match), "the page didn't move as predicted");
+        assert!(on_screen == shown.pixels.data);
+        nothing_left_behind(&layers, &screen);
+        // The frame comes, as predicted: only the blank rows are sent.
+        let mut out = Vec::new();
+        let new = frame(12);
+        assert_eq!(
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2),
+            Some(Sent::Strips { shift: 0, strips: 1 })
+        );
+        screen.feed(&out, cell);
+        assert!(screen.page(2, cell, width, height) == new.data);
+        // Predicted twice, but the page moved less, then not at all: the
+        // frames put it right.
+        let mut out = Vec::new();
+        assert!(layers.predict(&mut out, 4));
+        assert!(layers.predict(&mut out, 4));
+        screen.feed(&out, cell);
+        draw(&mut layers, &mut screen, 15);
+        let mut out = Vec::new();
+        assert!(layers.predict(&mut out, 4));
+        screen.feed(&out, cell);
+        draw(&mut layers, &mut screen, 15);
+        nothing_left_behind(&layers, &screen);
+    }
+
+    #[test]
+    fn softened_to_fit_then_sharpened() {
+        // 4 columns and 30 rows of 4x4 cells; a budget of a byte softens
+        // everything sent, whole frames and strips.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let frame = |scrolled: u32| frame(width, height, |x, y| ((y + scrolled) * 13 % 256 + x * 7) as u8);
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        layers.set_budget(Some(1));
+        for scrolled in [0, 9, 30] {
+            let new = frame(scrolled);
+            let mut out = Vec::new();
+            layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+            screen.feed(&out, cell);
+            assert!(screen.page(2, cell, width, height) != new.data, "nothing softened at {scrolled}");
+            assert!(layers.soft());
+            nothing_left_behind(&layers, &screen);
+        }
+        // Sharpened a band at a time, the screen ends as the frame.
+        let new = frame(30);
+        for _ in 0..30 {
+            let mut out = Vec::new();
+            if layers.sharpen(&mut out, (width * 16) as u64).is_none() {
+                break;
+            }
+            screen.feed(&out, cell);
+            nothing_left_behind(&layers, &screen);
+        }
+        assert!(!layers.soft());
+        assert!(screen.page(2, cell, width, height) == new.data);
+        // Scrolled back with no budget, softened rows aren't placed again
+        // as if they were the page's.
+        layers.set_budget(None);
+        let new = frame(9);
+        let mut out = Vec::new();
+        layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+        screen.feed(&out, cell);
+        assert!(screen.page(2, cell, width, height) == new.data);
+    }
+
+    #[test]
+    fn a_slow_link_never_gets_the_whole_frame_from_sharpening() {
+        // Sharpening asked for the whole page on a slow link sends bands of
+        // less than half of it, never the frame again whole.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        let (width, height) = (16, 120);
+        let new = frame(width, height, |x, y| ((y * 13) % 256 + x * 7) as u8);
+        let (mut layers, mut screen) = (Layers::default(), Screen::default());
+        layers.set_budget(Some(1));
+        let mut out = Vec::new();
+        layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
+        screen.feed(&out, cell);
+        let mut rounds = 0;
+        loop {
+            let mut out = Vec::new();
+            if layers.sharpen(&mut out, u64::MAX).is_none() {
+                break;
+            }
+            let text = String::from_utf8(out.clone()).unwrap();
+            assert!(!text.contains(&format!("v={height},")), "sent the whole frame: {text:?}");
+            screen.feed(&out, cell);
+            rounds += 1;
+            assert!(rounds < 10);
+        }
+        assert!(rounds >= 2);
+        assert!(screen.page(2, cell, width, height) == new.data);
+    }
+
+    #[test]
+    fn a_softened_frame_is_never_bigger_than_the_png() {
+        // Smooth, with rows alike: a PNG's filters shrink it to little,
+        // which softened raw pixels may not beat.
+        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
+        for at in [|x: u32, y: u32| (x * 3 + y) as u8, |x: u32, y: u32| ((x * 37 + y * 91) % 251) as u8] {
+            let new = frame(16, 120, at);
+            let png = encode(&new);
+            let mut layers = Layers::default();
+            layers.set_budget(Some(1));
+            let mut out = Vec::new();
+            layers.draw(&mut out, &png, cols, rows, cell, 2).unwrap();
+            assert!(out.len() <= png.len() + 200, "{} bytes for a PNG of {}", out.len(), png.len());
+        }
+    }
+
+    #[test]
+    fn soften_averages_squares() {
+        let pixels = frame(4, 2, |x, _| (x * 10) as u8);
+        assert_eq!(soften(&pixels, 2).data, frame(4, 2, |x, _| if x < 2 { 5 } else { 25 }).data);
+        assert_eq!(soften(&pixels, 1).data, pixels.data);
+        // Squares cut short by the edge average what they have.
+        let odd = frame(3, 1, |x, _| (x * 10) as u8);
+        assert_eq!(soften(&odd, 2).data, frame(3, 1, |x, _| if x < 2 { 5 } else { 20 }).data);
     }
 
     /// Check that the terminal holds exactly the images and placements

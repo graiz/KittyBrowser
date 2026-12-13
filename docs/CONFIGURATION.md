@@ -5,7 +5,7 @@ Flags and environment variables. Most people need none of them; `kb
 
 | Setting | Does |
 | --- | --- |
-| `--scale N` | Device pixels per CSS pixel: 2 by default on macOS, 1 elsewhere |
+| `--scale N` | Device pixels per CSS pixel: by default 2 if the terminal's cells are 24 pixels tall or more, else 1 |
 | `--dark`, `--light` | The colour scheme pages are told you prefer; by default, the terminal's |
 | `--name NAME` | Answer to `kb ctl -i NAME` and keep a profile of its own, `~/.kittybrowser/profiles/NAME` |
 | `--devtools` | Serve Chrome DevTools on a port of 127.0.0.1, for F12 (any program on this machine can then reach the browser) |
