@@ -544,10 +544,15 @@ within 20 ms) but resolution. These make it follow the finger:
   often from before the last steps; drawn as it is, it took the page back
   (40 times in one replayed scroll). So it is moved ahead again, to where
   the steps have put the page, in the same synchronized update. Steps are
-  only moved ahead while Chrome's frames show the page scrolling that way
-  (not at its end, nor in a box that scrolls inside it), and if no frame
-  comes within 150 ms the last is drawn again, putting right a step the
-  page didn't take. On the test page, the page followed the finger 4 ms
+  only moved ahead while Chrome's frames show the page scrolling that way:
+  a frame 100 ms after the last movement that shows the page still stops
+  it (the page is at its end), and so does the wheel turning somewhere
+  else, more than 32 CSS pixels away, where a box inside the page may be
+  what scrolls; frames from before that move don't start it again. Moving
+  ahead through the page while a box beside it scrolled had moved the
+  page 36 times it didn't move, then took it back 139 pixels; now none.
+  If no frame comes within 150 ms the last is drawn again, putting right
+  a step the page didn't take. On the test page, the page followed the finger 4 ms
   behind instead of 96 on a fast link, and 100 instead of 212 on a 2 Mbit/s
   one, at 20 to 30 frames a second instead of 14.
 - **Keys.** Chrome is started with `--disable-smooth-scrolling`, so an

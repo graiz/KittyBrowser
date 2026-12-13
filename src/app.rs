@@ -360,7 +360,15 @@ const GLIDE_STEP: Duration = Duration::from_millis(8);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Steps are moved ahead of Chrome's frame while it showed the page
 /// scrolling that way this recently.
-const PREDICT_WITHIN: Duration = Duration::from_millis(400);
+const PREDICT_WITHIN: Duration = Duration::from_millis(250);
+/// The wheel turned this many CSS pixels from where it last did is over
+/// something else, which may scroll by itself.
+const MOVED_AWAY: f64 = 32.0;
+/// Frames of a scroll come for this long after the wheel stops.
+const IN_FLIGHT_FRAMES: Duration = Duration::from_millis(150);
+/// A frame this long after the page last moved that shows it still says
+/// it has stopped (Chrome's frames come 20 to 50 ms after a step).
+const STOPPED: Duration = Duration::from_millis(100);
 /// What was moved ahead of Chrome's frame is put right by drawing the last
 /// frame again, if no new one has come in this long (the page didn't move).
 const PREDICT_CHECK: Duration = Duration::from_millis(150);
@@ -570,6 +578,9 @@ struct App {
     /// When Chrome's frames last showed the page scrolling, and which way
     /// (1 down, -1 up).
     scrolled: Option<(Instant, f64)>,
+    /// Frames before this are from scrolling done before the wheel moved
+    /// elsewhere, and don't say what scrolls there.
+    scrolled_after: Instant,
     /// Device pixels the glide has sent that `predict` hasn't yet moved.
     predict_carry: f64,
     /// Where the page shows scrolled to, in CSS pixels, when it was moved
@@ -839,6 +850,7 @@ fn browse(
         queries: 0,
         sharpen_held: false,
         scrolled: None,
+        scrolled_after: Instant::now(),
         predict_carry: 0.0,
         predicted_to: None,
         predicted_at: None,
@@ -1205,8 +1217,12 @@ fn browse(
                             if fits && app.frame.as_deref() != Some(png.as_str()) {
                                 app.frame = Some(png);
                                 let moved = app.chrome.frame_scroll().1 - app.frame_scroll.1;
-                                if moved != 0.0 {
+                                if moved != 0.0 && Instant::now() >= app.scrolled_after {
                                     app.scrolled = Some((Instant::now(), moved.signum()));
+                                } else if app.scrolled.is_some_and(|(at, _)| at.elapsed() >= STOPPED) {
+                                    // The wheel went on, but the page didn't: it
+                                    // is at its end, or a box inside it scrolls.
+                                    app.scrolled = None;
                                 }
                                 app.frame_scroll = app.chrome.frame_scroll();
                                 app.frame_at = Instant::now();
@@ -3278,6 +3294,13 @@ impl App {
                     self.chrome.wheel(x, y, 0.0, dy as f64 * step_y, modifiers);
                 } else if dy != 0 {
                     self.glide.tick(dy, step_y, Instant::now());
+                    // The wheel turned somewhere else: what scrolls there
+                    // may not be the page, so nothing moves ahead of Chrome
+                    // until its frames show what does.
+                    if (x - self.glide_at.x).abs() + (y - self.glide_at.y).abs() > MOVED_AWAY {
+                        self.scrolled = None;
+                        self.scrolled_after = Instant::now() + IN_FLIGHT_FRAMES;
+                    }
                     self.glide_at = WheelAt { x, y, modifiers };
                     self.glide();
                 }
