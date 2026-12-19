@@ -61,6 +61,5 @@ python3 tools/scroll/score.py run.tsv run.log 0 run.inject
 way, and `BUFFER` the bytes in flight before kb's writes wait (64 KB).
 `KB_TRANSFER=pty` keeps frames on the pty: by file, the terminal would read
 their pixels from disk, past the link. `score.py` takes keys in the inject
-file as no ticks; it counts the page as shown where kb moved it ahead of
-Chrome's frame (`predicted` in the trace), too.
+file as no ticks.
 

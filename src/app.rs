@@ -358,23 +358,6 @@ const TICK: Duration = Duration::from_millis(100);
 const GLIDE_STEP: Duration = Duration::from_millis(8);
 /// Presses this close in time and place count as a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// Steps are moved ahead of Chrome's frame while it showed the page
-/// scrolling that way this recently.
-const PREDICT_WITHIN: Duration = Duration::from_millis(250);
-/// The wheel turned this many CSS pixels from where it last did is over
-/// something else, which may scroll by itself.
-const MOVED_AWAY: f64 = 32.0;
-/// Frames of a scroll come for this long after the wheel stops.
-const IN_FLIGHT_FRAMES: Duration = Duration::from_millis(150);
-/// A frame this long after the page last moved that shows it still says
-/// it has stopped (Chrome's frames come 20 to 50 ms after a step).
-const STOPPED: Duration = Duration::from_millis(100);
-/// What was moved ahead of Chrome's frame is put right by drawing the last
-/// frame again, if no new one has come in this long (the page didn't move).
-const PREDICT_CHECK: Duration = Duration::from_millis(150);
-/// How long the page is left alone before what was softened to fit a slow
-/// link is sharpened.
-const SETTLE: Duration = Duration::from_millis(300);
 /// How long after the last key, click or command the page counts as in use.
 const ACTIVE: Duration = Duration::from_millis(500);
 /// The least time between frames when the page isn't in use, and when the
@@ -569,29 +552,9 @@ struct App {
     drawn_mark: u64,
     /// How fast frames reach the terminal; a frame waits for the last.
     link: crate::link::Link,
-    /// How many bytes the last frame took to draw, to pace a slow link.
-    frame_bytes: usize,
     /// Status requests sent, counted against `ANSWERS` from when the
     /// terminal was last lent (see `await_answers`).
     queries: u64,
-    /// Sharpening found nothing it could send: it waits for a new frame.
-    sharpen_held: bool,
-    /// When Chrome's frames last showed the page scrolling, and which way
-    /// (1 down, -1 up).
-    scrolled: Option<(Instant, f64)>,
-    /// Frames before this are from scrolling done before the wheel moved
-    /// elsewhere, and don't say what scrolls there.
-    scrolled_after: Instant,
-    /// Device pixels the glide has sent that `predict` hasn't yet moved.
-    predict_carry: f64,
-    /// Where the page shows scrolled to, in CSS pixels, when it was moved
-    /// ahead of Chrome's frames.
-    predicted_to: Option<f64>,
-    /// When what shows was last moved ahead of Chrome's frame, if no frame
-    /// has been drawn since.
-    predicted_at: Option<Instant>,
-    /// When the last frame, or sharpening, was drawn.
-    last_drawn: Instant,
     /// When Chrome was last told it may send another frame.
     last_ack: Instant,
     /// Mouse buttons held, as a DevTools mask.
@@ -847,15 +810,7 @@ fn browse(
         undrawn: Undrawn::default(),
         drawn_mark: 0,
         link: crate::link::Link::default(),
-        frame_bytes: 0,
         queries: 0,
-        sharpen_held: false,
-        scrolled: None,
-        scrolled_after: Instant::now(),
-        predict_carry: 0.0,
-        predicted_to: None,
-        predicted_at: None,
-        last_drawn: Instant::now(),
         last_ack: Instant::now(),
         buttons: 0,
         last_press: None,
@@ -944,9 +899,6 @@ fn browse(
         // frame once the terminal has answered for the last (see `link`).
         if app.drawable(Instant::now()) {
             wait = Duration::ZERO;
-        }
-        if let Some(at) = app.predicted_at {
-            wait = wait.min(PREDICT_CHECK.saturating_sub(at.elapsed()));
         }
         if let Some(due) = app.link.next_due() {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
@@ -1217,14 +1169,6 @@ fn browse(
                             // frame again is nothing to draw.
                             if fits && app.frame.as_deref() != Some(png.as_str()) {
                                 app.frame = Some(png);
-                                let moved = app.chrome.frame_scroll().1 - app.frame_scroll.1;
-                                if moved != 0.0 && Instant::now() >= app.scrolled_after {
-                                    app.scrolled = Some((Instant::now(), moved.signum()));
-                                } else if app.scrolled.is_some_and(|(at, _)| at.elapsed() >= STOPPED) {
-                                    // The wheel went on, but the page didn't: it
-                                    // is at its end, or a box inside it scrolls.
-                                    app.scrolled = None;
-                                }
                                 app.frame_scroll = app.chrome.frame_scroll();
                                 app.frame_at = Instant::now();
                                 app.text_scroll = None;
@@ -1270,6 +1214,9 @@ fn browse(
             }
         }
         if let Some(result) = quit {
+            // Answers still on their way would reach the shell as typed
+            // text once kb has gone.
+            app.await_answers();
             break result;
         }
         redraw |= app.sync_questions();
@@ -1352,13 +1299,7 @@ fn browse(
         // latest frame, not every frame that came meanwhile.
         app.undrawn.frame |= new_frame;
         app.undrawn.other |= redraw;
-        if app.predicted_at.is_some_and(|at| at.elapsed() >= PREDICT_CHECK) {
-            app.predicted_at = None;
-            app.undrawn.frame = true;
-        }
-        if app.sharpen_due(Instant::now()) {
-            app.sharpen();
-        } else if app.drawable(Instant::now()) {
+        if app.drawable(Instant::now()) {
             let frame = app.undrawn.frame && app.link.ready(Instant::now());
             app.undrawn.other = false;
             app.undrawn.frame &= !frame;
@@ -1411,10 +1352,6 @@ impl App {
         }
     }
 
-    /// The least time between frames from Chrome. None while someone is
-    /// using the page; otherwise a page that moves by itself gets ten frames
-    /// a second, or two if the pane isn't the one in use, and Chrome is
-    /// spared drawing and encoding the rest.
     /// Whether what waits to be drawn can be now: the terminal has taken
     /// the last drawing, and a new frame waits too for the terminal to
     /// have shown the frames before it.
@@ -1423,64 +1360,27 @@ impl App {
         wanted && term::reached(self.drawn_mark)
     }
 
-    /// Whether to send the page's own pixels where they show softened: the
-    /// page has been left alone a while, and the terminal has the rest.
-    fn sharpen_due(&mut self, now: Instant) -> bool {
-        if self.link.ping_due(now) && term::reached(self.drawn_mark) {
-            let mut out = Vec::new();
-            self.ask(&mut out);
-            term::write(&out);
-        }
-        self.last_input.elapsed() >= SETTLE
-            && !self.sharpen_held
-            && self.last_drawn.elapsed() >= self.link.share_gap(self.frame_bytes)
-            && self.ascii.is_none()
-            && self.sixel.is_none()
-            && self.page.soft()
-            && self.link.ready(now)
-            && term::reached(self.drawn_mark)
-    }
-
-    /// Sharpen what shows softened, as much as the link takes in a few
-    /// frames' time.
-    fn sharpen(&mut self) {
-        let mut out = b"\x1b[?2026h".to_vec();
-        // A page's pixels come to about a byte each once compressed and
-        // encoded, so four frames' budget of bytes is about as many pixels:
-        // a pass the user's next scroll waits behind for a quarter of a
-        // second at most. `Layers::sharpen` sends at least a row of cells.
-        let area = self.link.budget().map_or(u64::MAX, |budget| budget as u64 * 4);
-        let Some(sent) = self.page.sharpen(&mut out, area) else {
-            // Nothing could be sharpened yet (the page moved ahead of its
-            // frame, or placements are crowded): not until the next frame.
-            self.sharpen_held = true;
-            return;
-        };
-        crate::trace::event("sharpen", format_args!("{sent}"));
-        out.extend_from_slice(b"\x1b[?2026l");
-        self.last_drawn = Instant::now();
-        self.ask(&mut out);
-        term::write(&out);
-        self.drawn_mark = term::mark();
-    }
-
     /// End `out`, a drawing, with a status request, to know when the
     /// terminal has it (see `link`): not while the terminal is lent, whose
     /// program would get the answer.
     fn ask(&mut self, out: &mut Vec<u8>) {
-        if !term::lent() && self.link.sent(out.len(), Instant::now()) {
+        if !term::lent() && self.link.sent(Instant::now()) {
             out.extend_from_slice(crate::link::QUERY);
             self.queries += 1;
         }
     }
 
+    /// The least time between frames from Chrome. None while someone is
+    /// using the page; otherwise a page that moves by itself gets ten frames
+    /// a second, or two if the pane isn't the one in use, and Chrome is
+    /// spared drawing and encoding the rest.
     fn frame_gap(&self) -> Duration {
         if self.last_input.elapsed() < ACTIVE {
             Duration::ZERO
         } else if self.focused {
-            IDLE_GAP.max(self.link.idle_gap(self.frame_bytes))
+            IDLE_GAP.max(self.link.idle_gap())
         } else {
-            UNFOCUSED_GAP.max(self.link.idle_gap(self.frame_bytes))
+            UNFOCUSED_GAP.max(self.link.idle_gap())
         }
     }
 
@@ -2105,28 +2005,7 @@ impl App {
                     self.sixel_holes = holes;
                     drawn
                 }
-                (None, None) => {
-                    self.page.set_budget(self.link.budget());
-                    let drawn = self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2);
-                    // A frame from before the steps already moved ahead of
-                    // it would take the page back: moved ahead again in the
-                    // same update, it doesn't.
-                    let scroll = self.frame_scroll.1;
-                    let scrolling = self.predicted_at.is_some_and(|at| at.elapsed() < PREDICT_CHECK);
-                    let way = self.scrolled.map_or(0.0, |(_, way)| way);
-                    self.predict_carry = 0.0;
-                    self.predicted_to = match self.predicted_to {
-                        Some(to) if scrolling && (to - scroll) * way >= 1.0 => {
-                            let shift = ((to - scroll) * self.page_scale()).round() as i64;
-                            self.page.predict(&mut out, shift).then(|| {
-                                crate::trace::event("predicted", format_args!("scroll {to:.1}"));
-                                to
-                            })
-                        }
-                        _ => None,
-                    };
-                    drawn
-                }
+                (None, None) => self.page.draw(&mut out, png, route, scaled, cols, rows, cell, 2),
             };
             crate::trace::event("draw", format_args!("{:.1}ms\t{drawn}", start.elapsed().as_secs_f64() * 1000.0));
             log(format_args!("drew {drawn}"));
@@ -2147,15 +2026,6 @@ impl App {
         self.render_modal(&mut out);
         self.render_tip(&mut out, tip);
         out.extend_from_slice(b"\x1b[?2026l");
-        if frame {
-            self.frame_bytes = out.len();
-            self.last_drawn = Instant::now();
-            self.sharpen_held = false;
-            // The frame drawn is what shows, unless moved ahead again.
-            if self.predicted_to.is_none() {
-                self.predicted_at = None;
-            }
-        }
         if frame {
             self.ask(&mut out);
         }
@@ -3070,36 +2940,6 @@ impl App {
             let WheelAt { x, y, modifiers } = self.glide_at;
             crate::trace::event("send", format_args!("0\t{step:.1}"));
             self.chrome.wheel(x, y, 0.0, step, modifiers);
-            self.predict(step);
-        }
-    }
-
-    /// Move what shows by a glide `step` (CSS pixels) at once, without
-    /// waiting for Chrome's frame, while the page is seen to scroll that
-    /// way: what comes into view is blank until the frame comes, about
-    /// Chrome's 20 to 50 ms later. Not when the page last stood still or
-    /// went the other way (at its end, or a box that scrolls inside it).
-    fn predict(&mut self, step: f64) {
-        let towards = self.scrolled.is_some_and(|(at, way)| at.elapsed() < PREDICT_WITHIN && way == step.signum());
-        if !towards || self.ascii.is_some() || self.sixel.is_some() || self.fixed.is_some() || self.zoom != 1.0 {
-            self.predict_carry = 0.0;
-            return;
-        }
-        self.predict_carry += step * self.page_scale();
-        let shift = self.predict_carry.trunc();
-        if shift == 0.0 || !self.link.ready(Instant::now()) {
-            return;
-        }
-        let mut out = b"\x1b[?2026h".to_vec();
-        if self.page.predict(&mut out, shift as i64) {
-            self.predict_carry -= shift;
-            out.extend_from_slice(b"\x1b[?2026l");
-            term::write(&out);
-            self.predicted_at = Some(Instant::now());
-            let to = self.predicted_to.unwrap_or(self.frame_scroll.1) + shift / self.page_scale();
-            self.predicted_to = Some(to);
-            crate::trace::event("predicted", format_args!("scroll {to:.1}"));
-            crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
         }
     }
 
@@ -3309,13 +3149,6 @@ impl App {
                     self.chrome.wheel(x, y, 0.0, dy as f64 * step_y, modifiers);
                 } else if dy != 0 {
                     self.glide.tick(dy, step_y, Instant::now());
-                    // The wheel turned somewhere else: what scrolls there
-                    // may not be the page, so nothing moves ahead of Chrome
-                    // until its frames show what does.
-                    if (x - self.glide_at.x).abs() + (y - self.glide_at.y).abs() > MOVED_AWAY {
-                        self.scrolled = None;
-                        self.scrolled_after = Instant::now() + IN_FLIGHT_FRAMES;
-                    }
                     self.glide_at = WheelAt { x, y, modifiers };
                     self.glide();
                 }

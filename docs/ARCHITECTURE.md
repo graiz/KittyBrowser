@@ -215,23 +215,12 @@ locally). So each frame is decoded and compared with the one on screen:
   split into the bands at its top and bottom that stayed where they were
   (`bands`: a sticky header, a bar fixed to the bottom) and the rest, so
   that a header keeps its placement instead of being sent with every step.
-  On a test page with a header 56 pixels tall, scrolling over a 2 Mbit/s
-  link sent 13% fewer bytes; a header of photographs saves more.
 - **What changed.** Whatever still differs (a caret, a typed word, a sticky
   header, the rows a scroll uncovered) is sent as small rectangles of raw
   pixels, laid on top with a higher z: by file where the terminal reads
   files, otherwise through the pty compressed with zlib (`f=24,o=z`,
   level 3, on a few threads). Levels 1 and 6 measured worse: 22% more bytes,
   or twice the time for 0.2% fewer.
-- **Softened, then sharpened.** On a slow link (see "A slow terminal"
-  below) a draw has a budget of bytes. Strips over it are averaged in 2x2
-  squares, or 4x4 if that isn't enough, which compress to about a third or
-  a tenth, and kept the same size, so placements stay exact; a whole frame
-  over it goes the same way instead of as Chrome's PNG. Such images are
-  marked soft: they aren't searched for rows to place again, and once the
-  page has been left alone for 300 ms, `sharpen` sends the page's own
-  pixels over the rows that show them, a band at a time, as much as the
-  link takes in about four frames' time.
 - **What came back.** Images that scroll off are kept for a while, two pages'
   worth, and kb keeps their rows' hashes; scrolling back places them again
   instead of sending them.
@@ -330,28 +319,19 @@ up to 5 seconds while it sent CNN's pictures over Tailscale). Each held
 frames kb took for drawn, and over a slow link they queued seconds deep.
 So each frame ends with a status request (`CSI 5 n`), which a terminal
 answers once it has acted on everything before it, and a new frame waits
-while those on their way would take the link more than 120 ms to clear.
-The answers' times give the link's latency (the quickest, mostly small
-frames and a lone request sent every 2 seconds) and its speed (a frame's
-bytes over its time beyond the latency). On a link slower than about
-30 Mbit/s a frame gets a budget of what crosses in 60 ms, and is softened
-to fit it (see "Softened, then sharpened"); a page left alone (an
-animation, an advertisement) takes at most a quarter of such a link. A
-terminal that hasn't answered the first request in 3 seconds is drawn to
-as before. Nor is the page held to a quarter of a link that is fast but
-whose terminal answers slowly (Rex reading files for a far client): an
-animation then gets a frame at most every four answers' times.
-
-Measured with `tools/scroll/slowlink.py` (2 Mbit/s, 30 ms each way) in Rex,
-replaying a trackpad scroll and arrow keys and Page Down, median frame time
-from kb to the terminal / 90th percentile / most, in ms:
-
-| | Before | After |
-| --- | --- | --- |
-| CNN, frames a second | 0.6 | 6 to 9 |
-| CNN, a frame's way to the terminal | 1140 / 3677 / 3747 | 141 to 159 / 236 to 311 / 642 to 654 |
-| A test page with a sticky header, arrow keys to rest, ms | 1171 | 202 to 278 |
-| The same, behind the finger | 260 ms | 100 to 140 ms |
+for the answers: two frames may be on their way while the terminal
+usually answers within 100 ms, one when it is slower. The next frame
+drawn is then the latest, not one from seconds ago. A page left alone (an
+animation, an advertisement) gets a frame at most every four of the
+terminal's usual answer times (the median of the last five), so it leaves
+most of a slow link to what the user does. A terminal that hasn't
+answered the first request in 3 seconds is drawn to as before, until an
+answer comes after all; an answer 5 seconds late is taken as lost, and
+two lost in a row stop the asking. Before kb lends the terminal to an
+editor, and before it quits, it waits for the answers still to come, so
+they don't reach the editor or the shell as typed text. Terminal
+multiplexers (tmux, screen) answer status requests themselves, at once,
+so behind one the link looks fast and nothing is held back.
 
 On a fast link nothing changes but what the requests cost: a few bytes a
 frame.
@@ -536,25 +516,6 @@ within 20 ms) but resolution. These make it follow the finger:
   meanwhile. Leaving waits for the writer at most a second, so a terminal
   that has stopped reading can't keep kb from quitting.
 
-- **Ahead of the frame** (`App::predict`, `Layers::predict`). Each glide
-  step moves what shows at once, before Chrome's frame comes: the parts of
-  the page that moved last time move by the step, and what stayed (a sticky
-  header) stays, with placements only, a few bytes. What comes into view is
-  blank until the frame fills it. Chrome's frame comes 20 to 50 ms later,
-  often from before the last steps; drawn as it is, it took the page back
-  (40 times in one replayed scroll). So it is moved ahead again, to where
-  the steps have put the page, in the same synchronized update. Steps are
-  only moved ahead while Chrome's frames show the page scrolling that way:
-  a frame 100 ms after the last movement that shows the page still stops
-  it (the page is at its end), and so does the wheel turning somewhere
-  else, more than 32 CSS pixels away, where a box inside the page may be
-  what scrolls; frames from before that move don't start it again. Moving
-  ahead through the page while a box beside it scrolled had moved the
-  page 36 times it didn't move, then took it back 139 pixels; now none.
-  If no frame comes within 150 ms the last is drawn again, putting right
-  a step the page didn't take. On the test page, the page followed the finger 4 ms
-  behind instead of 96 on a fast link, and 100 instead of 212 on a 2 Mbit/s
-  one, at 20 to 30 frames a second instead of 14.
 - **Keys.** Chrome is started with `--disable-smooth-scrolling`, so an
   arrow key or Page Down scrolls in one step instead of an animation of
   many frames; held, those animations queued behind each other, and over a

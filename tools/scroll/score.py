@@ -74,8 +74,7 @@ flushed_at, flushed = [f[0] for f in flushes], [f[1] for f in flushes]
 screen, delays = [], {"queue": [], "link": [], "terminal": [], "all": []}
 scrolled = None
 for t, kind, d in events:
-    # A frame, or what kb moved ahead of one (kb's predict).
-    if kind in ("frame", "predicted"):
+    if kind == "frame":
         scrolled = float(d[0].split()[1])
     elif kind == "written" and scrolled is not None and log and len(d) > 1:
         end = int(d[1])
