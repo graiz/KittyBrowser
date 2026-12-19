@@ -27,7 +27,6 @@ Notable changes to kb. The format follows
   tall or more, else 1. It was 2 on any Mac, which on a 1x display, or a
   terminal reached from one, laid pages out at half the pane's width.
   `--scale` still sets it.
-
 - The logo, and the light that circles it while the first page loads, are
   drawn in sixel too: in Windows Terminal, where there was only a black
   pane until the page came.

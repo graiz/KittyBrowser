@@ -103,11 +103,14 @@ impl Placement {
         let (shift, page) = (region.shift, self.on_page());
         let left = page.x.max(region.x.start);
         let right = (page.x + page.width).min(region.x.end);
-        let top = (page.y as i64).max(shift).max(0).max(region.y.start as i64 + shift);
+        // Rows of the region's own, before and after: what moves into it
+        // from a band that stayed (a sticky header) isn't shown again.
+        let top = (page.y as i64).max(shift).max(0).max(region.y.start as i64 + shift).max(region.y.start as i64);
         let bottom = ((page.y + page.height) as i64)
             .min(shift + height as i64)
             .min(height as i64)
-            .min(region.y.end as i64 + shift);
+            .min(region.y.end as i64 + shift)
+            .min(region.y.end as i64);
         if left >= right || top >= bottom {
             return None;
         }
@@ -331,29 +334,58 @@ impl Layers {
             self.shown = Some(old);
             return false;
         }
-        // What the screen shows now: the old frame moved, and blanks.
-        let bytes = if old.pixels.alpha { 4 } else { 3 };
-        let (width, height) = (old.pixels.width, old.pixels.height);
-        let stride = width as usize * bytes;
-        let mut pixels = Pixels { data: vec![0; old.pixels.data.len()], ..old.pixels };
+        // What the screen shows now: the old frame moved, and blanks. It is
+        // moved where it lies, pixels and hashes alike, rather than copied
+        // and hashed again: a glide does this up to every 8 ms, on frames
+        // of tens of megabytes.
+        let Shown { mut pixels, mut hashes, unknown: old_unknown } = old;
+        let bytes = if pixels.alpha { 4 } else { 3 };
+        let height = pixels.height;
+        let stride = pixels.width as usize * bytes;
+        let column = page.cell.0.max(1);
         let mut unknown: Vec<Rect> = Vec::new();
         for region in &regions {
             let (left, right) = (region.x.start as usize * bytes, region.x.end as usize * bytes);
-            for y in region.y.clone() {
+            let columns = (region.x.start / column) as usize..region.x.end.div_ceil(column) as usize;
+            // Moving up, each row comes from one below, not yet moved;
+            // down, from one above: so the rows go in that order.
+            let rows: Box<dyn Iterator<Item = u32>> = match region.shift > 0 {
+                true => Box::new(region.y.clone()),
+                false => Box::new(region.y.clone().rev()),
+            };
+            for y in rows {
                 let from = y as i64 + region.shift;
-                let known = (0..height as i64).contains(&from)
-                    && !old.unknown.iter().any(|r| {
+                // A row comes from the part of the page it moves with: what
+                // comes into view below a sticky header is new, not the
+                // header.
+                let known = (region.y.start as i64..region.y.end as i64).contains(&from)
+                    && !old_unknown.iter().any(|r| {
                         (r.y..r.y + r.height).contains(&(from as u32))
                             && r.x < region.x.end
                             && region.x.start < r.x + r.width
                     });
+                let at = y as usize * stride;
                 if known {
-                    let from = from as usize * stride;
-                    pixels.data[y as usize * stride..][left..right]
-                        .copy_from_slice(&old.pixels.data[from..][left..right]);
+                    let from = from as usize;
+                    if from != y as usize {
+                        pixels.data.copy_within(from * stride + left..from * stride + right, at + left);
+                        for c in columns.clone() {
+                            hashes[c * height as usize + y as usize] = hashes[c * height as usize + from];
+                        }
+                    }
                     continue;
                 }
+                pixels.data[at + left..at + right].fill(0);
+                // Unknown cells match nothing, so nothing is taken to have
+                // moved from them.
+                for c in columns.clone() {
+                    hashes[c * height as usize + y as usize] = mix(self.clock ^ 0x5eed, (c as u64) << 32 | y as u64);
+                }
                 match unknown.last_mut() {
+                    Some(r) if r.x == region.x.start && r.y == y + 1 && r.width == region.x.end - r.x => {
+                        r.y = y;
+                        r.height += 1
+                    }
                     Some(r) if r.x == region.x.start && r.y + r.height == y && r.width == region.x.end - r.x => {
                         r.height += 1
                     }
@@ -361,20 +393,6 @@ impl Layers {
                 }
             }
         }
-        let mut hashes = column_hashes(&pixels, page.cell.0);
-        // Unknown cells match nothing, so nothing is taken to have moved
-        // from them.
-        let columns = hashes.len() / height.max(1) as usize;
-        for rect in &unknown {
-            let first = (rect.x / page.cell.0) as usize;
-            let last = ((rect.x + rect.width).div_ceil(page.cell.0) as usize).min(columns);
-            for c in first..last {
-                for y in rect.y..rect.y + rect.height {
-                    hashes[c * height as usize + y as usize] = mix(self.clock ^ 0x5eed, (c as u64) << 32 | y as u64);
-                }
-            }
-        }
-        self.spare = old.pixels.data;
         self.shown = Some(Shown { pixels, hashes, unknown });
         true
     }
@@ -1224,8 +1242,8 @@ fn bands(region: Region, old: &[u64], new: &[u64], height: usize, column: u32) -
 }
 
 /// The rectangles of `new` in `region` that differ from `old` moved as the
-/// region says, top to bottom. Rows with nothing in `old` to come from
-/// differ.
+/// region says, top to bottom. Rows with nothing in `old` to come from,
+/// in the region, differ.
 fn changed(old: &Pixels, new: &Pixels, region: &Region, unknown: &[Rect]) -> Vec<Rect> {
     let bytes = if new.alpha { 4 } else { 3 };
     let stride = new.width as usize * bytes;
@@ -1241,7 +1259,9 @@ fn changed(old: &Pixels, new: &Pixels, region: &Region, unknown: &[Rect]) -> Vec
                 .iter()
                 .any(|r| (r.y..r.y + r.height).contains(&from) && r.x < region.x.end && region.x.start < r.x + r.width)
         };
-        let span = if (0..old.height as i64).contains(&from) && known(from as u32) {
+        // Only rows of the region came with it (see `Placement::moved`).
+        let span = if (region.y.start as i64..region.y.end.min(old.height) as i64).contains(&from) && known(from as u32)
+        {
             let before = &old.data[from as usize * stride..][left..right];
             // Most rows are the same, and comparing them whole is quickest.
             (row != before).then(|| row.iter().zip(before).position(|(a, b)| a != b).unwrap_or(0)).map(|first| {
@@ -1713,6 +1733,26 @@ pub(crate) mod tests {
         assert!(layers.predict(&mut out, 4));
         screen.feed(&out, cell);
         draw(&mut layers, &mut screen, 15);
+        nothing_left_behind(&layers, &screen);
+
+        // Back up the page: moved where it lies, the rows go bottom first,
+        // and the hashes moved with them are those of the pixels.
+        draw(&mut layers, &mut screen, 24);
+        draw(&mut layers, &mut screen, 18);
+        let mut out = Vec::new();
+        assert!(layers.predict(&mut out, -6));
+        screen.feed(&out, cell);
+        let shown = layers.shown.as_ref().unwrap();
+        assert_eq!(shown.unknown, vec![Rect { x: 0, y: 8, width: 16, height: 6 }]);
+        let on_screen = screen.page(2, cell, width, height);
+        let expected = frame(12);
+        let rows_match = |y: usize| on_screen[y * 48..][..48] == expected.data[y * 48..][..48];
+        assert!((0..8).chain(14..120).all(rows_match), "the page didn't move as predicted");
+        assert!(on_screen == shown.pixels.data);
+        let hashes = column_hashes(&shown.pixels, cell.0);
+        let known = |i: usize| !(8..14).contains(&(i % height as usize));
+        assert!((0..hashes.len()).filter(|&i| known(i)).all(|i| hashes[i] == shown.hashes[i]));
+        draw(&mut layers, &mut screen, 12);
         nothing_left_behind(&layers, &screen);
     }
 

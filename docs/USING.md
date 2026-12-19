@@ -106,8 +106,8 @@ big or too small, start it with `--scale 1` or `--scale 2`.
 
 kb looks for `google-chrome`, `google-chrome-stable`, `chromium`,
 `chromium-browser`, `microsoft-edge` and `brave-browser` on your `PATH`; set
-`KB_CHROME=/path/to/browser` for anything else. Linux builds cleanly but has had little use, so please
-open an issue with what you find.
+`KB_CHROME=/path/to/browser` for anything else. Linux builds cleanly but
+has had little use, so please open an issue with what you find.
 
 ### Windows
 

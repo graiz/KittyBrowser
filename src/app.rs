@@ -571,7 +571,8 @@ struct App {
     link: crate::link::Link,
     /// How many bytes the last frame took to draw, to pace a slow link.
     frame_bytes: usize,
-    /// Status requests sent, in all (see `ANSWERS`).
+    /// Status requests sent, counted against `ANSWERS` from when the
+    /// terminal was last lent (see `await_answers`).
     queries: u64,
     /// Sharpening found nothing it could send: it waits for a new frame.
     sharpen_held: bool,
@@ -1444,7 +1445,11 @@ impl App {
     /// frames' time.
     fn sharpen(&mut self) {
         let mut out = b"\x1b[?2026h".to_vec();
-        let area = self.link.budget().map_or(u64::MAX, |budget| (budget as u64 * 4).max(200_000));
+        // A page's pixels come to about a byte each once compressed and
+        // encoded, so four frames' budget of bytes is about as many pixels:
+        // a pass the user's next scroll waits behind for a quarter of a
+        // second at most. `Layers::sharpen` sends at least a row of cells.
+        let area = self.link.budget().map_or(u64::MAX, |budget| budget as u64 * 4);
         let Some(sent) = self.page.sharpen(&mut out, area) else {
             // Nothing could be sharpened yet (the page moved ahead of its
             // frame, or placements are crowded): not until the next frame.
@@ -2146,6 +2151,10 @@ impl App {
             self.frame_bytes = out.len();
             self.last_drawn = Instant::now();
             self.sharpen_held = false;
+            // The frame drawn is what shows, unless moved ahead again.
+            if self.predicted_to.is_none() {
+                self.predicted_at = None;
+            }
         }
         if frame {
             self.ask(&mut out);
@@ -2744,11 +2753,17 @@ impl App {
     /// Wait a moment for the answers to status requests still to come, so
     /// that they reach kb rather than the program the terminal is lent to,
     /// as keys it didn't type.
+    ///
+    /// As long as the link takes to answer for what is on its way (frames
+    /// are paced so that is little), within limits. Answers lost earlier
+    /// are not waited for again: the count starts afresh each time.
     fn await_answers(&mut self) {
         let start = Instant::now();
-        while ANSWERS.load(Ordering::SeqCst) < self.queries && start.elapsed() < Duration::from_millis(300) {
+        let most = self.link.drain_time().clamp(Duration::from_millis(300), Duration::from_secs(2));
+        while ANSWERS.load(Ordering::SeqCst) < self.queries && start.elapsed() < most {
             std::thread::sleep(Duration::from_millis(5));
         }
+        self.queries = ANSWERS.load(Ordering::SeqCst);
         self.link.forget();
     }
 

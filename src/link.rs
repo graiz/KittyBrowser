@@ -50,6 +50,8 @@ const IDLE_MAX: Duration = Duration::from_secs(2);
 const PING_GAP: Duration = Duration::from_secs(2);
 /// Frames smaller than this say little about the link's speed.
 const SAMPLE_BYTES: usize = 8 * 1024;
+/// How many answers' times the terminal's usual answer time is taken from.
+const ANSWER_TIMES: usize = 5;
 
 #[derive(Default)]
 pub struct Link {
@@ -64,13 +66,15 @@ pub struct Link {
     quickest: VecDeque<(Instant, Duration)>,
     /// Bytes a second the link carries, once measured.
     rate: Option<f64>,
-    /// The last frame's time from sent to answered.
-    last: Option<Duration>,
+    /// The last few frames' times from sent to answered, newest last.
+    times: VecDeque<Duration>,
     /// When a frame or a lone request last went.
     last_sent: Option<Instant>,
-    /// Answers still to come for requests given up as lost: they are for
-    /// no frame now waiting, and are passed over.
-    ignore: usize,
+    /// Requests given up as lost, by when: their answers, if they come,
+    /// are for no frame now waiting, and are passed over. An answer can't
+    /// say which request it is for, so one that hasn't come in `LOST` more
+    /// is taken never to come, lest every answer after it be passed over.
+    ignore: VecDeque<Instant>,
     /// Requests given up as lost since the last answer.
     lost: usize,
 }
@@ -98,13 +102,22 @@ impl Link {
     pub fn answered(&mut self, now: Instant) {
         self.answers = true;
         self.lost = 0;
-        if self.ignore > 0 {
-            self.ignore -= 1;
+        if self.deaf {
+            // Late, but it answers after all: a first frame over a slow
+            // link can take longer than `NO_ANSWER` to cross.
+            self.deaf = false;
+            crate::trace::event("answer", format_args!("late: asking again"));
+        }
+        self.ignore.retain(|given_up| now.saturating_duration_since(*given_up) < LOST);
+        if self.ignore.pop_front().is_some() {
             return;
         }
         let Some((sent, bytes)) = self.waiting.pop_front() else { return };
         let took = now.saturating_duration_since(sent);
-        self.last = Some(took);
+        if self.times.len() == ANSWER_TIMES {
+            self.times.pop_front();
+        }
+        self.times.push_back(took);
         // Small frames show the latency; a big one only bounds it.
         self.quickest.retain(|(at, _)| now - *at < BASE_WINDOW);
         if bytes < SAMPLE_BYTES || self.quickest.is_empty() {
@@ -139,19 +152,19 @@ impl Link {
             let waited = now.saturating_duration_since(sent);
             if !self.answers {
                 if waited > NO_ANSWER {
-                    self.stop_asking("the terminal doesn't answer status requests");
+                    self.stop_asking("the terminal doesn't answer status requests", now);
                 }
                 return true;
             }
             if waited > LOST {
                 // What is waiting is all as good as lost: its answers, if
                 // they come, are for frames gone, not those sent next.
-                self.ignore += self.waiting.len();
+                self.ignore.extend(std::iter::repeat_n(now, self.waiting.len()));
                 self.waiting.clear();
                 self.lost += 1;
                 crate::trace::event("answer", format_args!("lost"));
                 if self.lost >= 2 {
-                    self.stop_asking("the terminal stopped answering status requests");
+                    self.stop_asking("the terminal stopped answering status requests", now);
                 }
                 return true;
             }
@@ -175,10 +188,30 @@ impl Link {
     ///
     /// A terminal slow to answer, whatever the frames' size (by file only
     /// names cross the pty, and the terminal reads the pixels itself), gets
-    /// a frame at most every four of its answers' times.
+    /// a frame at most every four of its usual answer times: the median of
+    /// the last few, so that one slow answer (a big frame to decode, a
+    /// pause in the terminal) doesn't slow an animation for long.
     pub fn idle_gap(&self, bytes: usize) -> Duration {
-        let by_answer = self.last.filter(|last| *last > SLOW_ANSWER).map_or(Duration::ZERO, |last| last * 4);
+        let by_answer =
+            self.usual_answer().filter(|usual| *usual > SLOW_ANSWER).map_or(Duration::ZERO, |usual| usual * 4);
         self.share_gap(bytes).max(by_answer).min(IDLE_MAX)
+    }
+
+    /// The median of the last few answers' times, the lower of the two
+    /// middle ones when there are an even number.
+    fn usual_answer(&self) -> Option<Duration> {
+        let mut times: Vec<Duration> = self.times.iter().copied().collect();
+        times.sort();
+        times.get(times.len().checked_sub(1)? / 2).copied()
+    }
+
+    /// About how long the terminal takes to answer for everything sent so
+    /// far: its latency, and the bytes on their way at the link's speed.
+    pub fn drain_time(&self) -> Duration {
+        let latency = self.quickest.iter().map(|(_, t)| *t).min().unwrap_or_default();
+        let bytes: usize = self.waiting.iter().map(|(_, bytes)| bytes).sum();
+        let moving = self.rate.map_or(Duration::ZERO, |rate| Duration::from_secs_f64(bytes as f64 / rate));
+        latency * 2 + moving
     }
 
     /// The least time between draws of `bytes` for them to take no more
@@ -192,8 +225,10 @@ impl Link {
         }
     }
 
-    fn stop_asking(&mut self, why: &str) {
+    fn stop_asking(&mut self, why: &str, now: Instant) {
         self.deaf = true;
+        // Should their answers come after all, they are for no frame.
+        self.ignore.extend(std::iter::repeat_n(now, self.waiting.len()));
         self.waiting.clear();
         crate::trace::event("answer", format_args!("none: {why}"));
     }
@@ -202,7 +237,7 @@ impl Link {
     /// read or will read any answers still to come: nothing is waiting.
     pub fn forget(&mut self) {
         self.waiting.clear();
-        self.ignore = 0;
+        self.ignore.clear();
     }
 
     /// When a frame waiting would be taken as lost or the terminal as
@@ -276,7 +311,7 @@ mod tests {
         assert_eq!(link.waiting.len(), 1);
         link.answered(at + ms(200));
         assert!(link.waiting.is_empty());
-        assert_eq!(link.last, Some(ms(200)));
+        assert_eq!(link.times.back(), Some(&ms(200)));
         // Then it stops answering: lost twice running, it isn't asked.
         let at = at + ms(300);
         link.sent(1000, at);
@@ -297,7 +332,7 @@ mod tests {
         assert!(link.ready(start + ms(41)));
         // An answer that comes anyway is for nothing.
         link.answered(start + ms(50));
-        assert_eq!(link.last, Some(ms(30)));
+        assert_eq!(link.times.back(), Some(&ms(30)));
     }
 
     #[test]
@@ -313,8 +348,12 @@ mod tests {
         link.answered(at + ms(430));
         let budget = link.budget().unwrap();
         assert!((14_000..16_000).contains(&budget), "{budget}");
-        // A quarter of 250 KB a second would be a 25 KB frame every 400
-        // ms, but the last answer took 430 ms: every four of those.
+        // Another the same: the terminal usually takes 430 ms to answer. A
+        // quarter of 250 KB a second would be a 25 KB frame every 400 ms,
+        // but that is every four of its answers' times.
+        let at = at + ms(500);
+        link.sent(100_000, at);
+        link.answered(at + ms(430));
         assert_eq!(link.idle_gap(25_000), ms(1720));
         assert_eq!(link.idle_gap(1_000_000), IDLE_MAX);
         // One frame waiting that takes long: no second.
@@ -333,10 +372,53 @@ mod tests {
         }
         assert_eq!(link.budget(), None);
         assert_eq!(link.idle_gap(400_000), Duration::ZERO);
-        // Small frames, but the terminal took 300 ms to answer.
+        // One slow answer (a big frame to decode, say) changes nothing.
         let at = start + ms(200);
         link.sent(300, at);
         link.answered(at + ms(300));
+        assert_eq!(link.idle_gap(300), Duration::ZERO);
+        // Small frames, but the terminal usually takes 300 ms to answer.
+        for n in 1..3 {
+            let at = start + ms(200 + n * 400);
+            link.sent(300, at);
+            link.answered(at + ms(300));
+        }
         assert_eq!(link.idle_gap(300), ms(1200));
+    }
+
+    #[test]
+    fn a_first_answer_slower_than_no_answer_starts_the_asking_again() {
+        let (mut link, start) = (Link::default(), Instant::now());
+        // A big first frame over a slow link: no answer within NO_ANSWER.
+        link.sent(1_000_000, start);
+        assert!(link.ready(start + NO_ANSWER + ms(1)));
+        assert!(!link.sent(1000, start + NO_ANSWER + ms(2)));
+        // Its answer comes after all: the terminal is asked again, and the
+        // late answer is for no frame sent since.
+        link.answered(start + ms(8000));
+        assert!(link.sent(1000, start + ms(8100)));
+        assert_eq!(link.waiting.len(), 1);
+        link.answered(start + ms(8130));
+        assert!(link.waiting.is_empty());
+        assert_eq!(link.times.back(), Some(&ms(30)));
+    }
+
+    #[test]
+    fn answers_that_never_come_are_not_waited_for_forever() {
+        let (mut link, start) = (Link::default(), Instant::now());
+        link.sent(500, start);
+        link.answered(start + ms(30));
+        // Two frames go, and their answers are lost for good.
+        link.sent(20_000, start + ms(100));
+        link.sent(20_000, start + ms(110));
+        let given_up = start + ms(100) + LOST + ms(1);
+        assert!(link.ready(given_up));
+        // Long after, a frame is answered: the answer is its own, not
+        // taken for one of those lost.
+        let at = given_up + LOST + ms(10);
+        link.sent(500, at);
+        link.answered(at + ms(40));
+        assert!(link.waiting.is_empty());
+        assert_eq!(link.times.back(), Some(&ms(40)));
     }
 }
