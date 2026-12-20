@@ -211,10 +211,7 @@ locally). So each frame is decoded and compared with the one on screen:
   moved alike become one region, so a sidebar that stays put and an article
   that scrolls are each found. Images already in the terminal are placed
   again, shifted, with a source rectangle and a pixel offset inside the cell,
-  and only the newly exposed rows are sent. A region that moved is then
-  split into the bands at its top and bottom that stayed where they were
-  (`bands`: a sticky header, a bar fixed to the bottom) and the rest, so
-  that a header keeps its placement instead of being sent with every step.
+  and only the newly exposed rows are sent.
 - **What changed.** Whatever still differs (a caret, a typed word, a sticky
   header, the rows a scroll uncovered) is sent as small rectangles of raw
   pixels, laid on top with a higher z: by file where the terminal reads
@@ -439,13 +436,8 @@ window size every 100 ms rather than handling SIGWINCH; a new Rex pane
 reports 80x24 for a moment before it is laid out, and the poll picks up the
 real size.
 
-The device pixel ratio is not reported by the terminal, so it is guessed
-from the cell: 2 if a cell is 24 pixels tall or more (a Retina screen's,
-or a large font's, which the page then matches), else 1. Without pixel
-sizes it is 2 on macOS and 1 elsewhere. `--scale` sets it. It is worked out
-once, at start, as Chrome's scale is fixed per run. Before, it was always 2
-on macOS, which on a 1x display, or in a terminal reached from one, laid
-pages out half as wide as the pane, in a phone's layout.
+The device pixel ratio is not reported by the terminal: `--scale`, default 2
+on macOS.
 
 ### Input (`input.rs`)
 

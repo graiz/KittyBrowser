@@ -30,9 +30,6 @@ pub struct Options {
     pub url: Option<String>,
     /// Device pixels per CSS pixel.
     pub scale: f64,
-    /// Whether `scale` was given (--scale); if not, it is worked out from
-    /// the terminal's cells.
-    pub scale_given: bool,
     /// Serve Chrome DevTools on a local port, for `devtools` (F12).
     pub devtools: bool,
     /// Tell pages to use a dark (true) or light colour scheme, rather than
@@ -728,12 +725,7 @@ fn browse(
         }
     });
 
-    let scale = match options.scale_given {
-        true => options.scale,
-        false => size::settled_scale().unwrap_or(options.scale),
-    };
-    log(format_args!("scale {scale}"));
-    let (chrome, mut receiver) = Chrome::launch(profile, scale, options.devtools)?;
+    let (chrome, mut receiver) = Chrome::launch(profile, options.scale, options.devtools)?;
     std::thread::spawn(move || {
         while let Ok(Some(message)) = receiver.recv() {
             if tx.send(Msg::Chrome(message)).is_err() {
@@ -757,7 +749,7 @@ fn browse(
     let ascii_at_start = ascii.is_some();
     let mut app = App {
         chrome,
-        scale,
+        scale: options.scale,
         window,
         reported_cell: None,
         pixel_mouse: false,

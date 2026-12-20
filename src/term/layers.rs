@@ -103,14 +103,8 @@ impl Placement {
         let (shift, page) = (region.shift, self.on_page());
         let left = page.x.max(region.x.start);
         let right = (page.x + page.width).min(region.x.end);
-        // Rows of the region's own, before and after: what moves into it
-        // from a band that stayed (a sticky header) isn't shown again.
-        let top = (page.y as i64).max(shift).max(0).max(region.y.start as i64 + shift).max(region.y.start as i64);
-        let bottom = ((page.y + page.height) as i64)
-            .min(shift + height as i64)
-            .min(height as i64)
-            .min(region.y.end as i64 + shift)
-            .min(region.y.end as i64);
+        let top = (page.y as i64).max(shift).max(0);
+        let bottom = ((page.y + page.height) as i64).min(shift + height as i64).min(height as i64);
         if left >= right || top >= bottom {
             return None;
         }
@@ -129,21 +123,12 @@ impl Placement {
     }
 }
 
-/// Columns `x` and rows `y` of the page, which moved up by `shift` pixels
-/// (down if negative): row `y` of the new frame is row `y + shift` of the
-/// old.
+/// Columns `x` of the page, which moved up by `shift` pixels (down if
+/// negative): row `y` of the new frame is row `y + shift` of the old.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Region {
     x: std::ops::Range<u32>,
-    y: std::ops::Range<u32>,
     shift: i64,
-}
-
-impl Region {
-    /// All rows of columns `x`, on a page `height` pixels tall.
-    fn columns(x: std::ops::Range<u32>, shift: i64, height: u32) -> Region {
-        Region { x, y: 0..height, shift }
-    }
 }
 
 /// What `Layers::draw` sent.
@@ -847,7 +832,7 @@ fn find_regions(old: &[u64], new: &[u64], height: usize, column: u32, width: u32
     // Little changed (a caret, a typed word): nothing moved worth finding,
     // and looking costs more than the rest of a frame's work.
     if old.iter().zip(new).filter(|(a, b)| a != b).count() * STILL < old.len() {
-        return vec![Region::columns(0..width, 0, height as u32)];
+        return vec![Region { x: 0..width, shift: 0 }];
     }
     let columns = old.len() / height.max(1);
     // Where each row that occurs once in its column of the old frame was,
@@ -891,42 +876,15 @@ fn find_regions(old: &[u64], new: &[u64], height: usize, column: u32, width: u32
         let x = c as u32 * column..((c as u32 + 1) * column).min(width);
         match regions.last_mut() {
             Some(region) if region.shift == shift => region.x.end = x.end,
-            _ => regions.push(Region::columns(x, shift, height as u32)),
+            _ => regions.push(Region { x, shift }),
         }
     }
-    regions.into_iter().flat_map(|region| bands(region, old, new, height, column)).collect()
-}
-
-/// `region` split into the band at its top and the one at its bottom that
-/// stayed where they were while the rest moved (a sticky header, a bar
-/// fixed to the bottom), and the rest. Left in the part that moves, such a
-/// band would be sent again with every step.
-fn bands(region: Region, old: &[u64], new: &[u64], height: usize, column: u32) -> Vec<Region> {
-    if region.shift == 0 {
-        return vec![region];
-    }
-    let columns = region.x.start as usize / column as usize..(region.x.end as usize).div_ceil(column as usize);
-    let still = |y: usize| columns.clone().all(|c| old[c * height + y] == new[c * height + y]);
-    // At most a third of the page each, so a page that barely moved isn't
-    // taken for one that stayed.
-    let most = height / 3;
-    let top = (0..most).take_while(|&y| still(y)).count() as u32;
-    let bottom = (0..most).take_while(|&y| still(height - 1 - y)).count() as u32;
-    let height = height as u32;
-    let mut parts = Vec::new();
-    if top > 0 {
-        parts.push(Region { x: region.x.clone(), y: 0..top, shift: 0 });
-    }
-    parts.push(Region { x: region.x.clone(), y: top..height - bottom, shift: region.shift });
-    if bottom > 0 {
-        parts.push(Region { x: region.x.clone(), y: height - bottom..height, shift: 0 });
-    }
-    parts
+    regions
 }
 
 /// The rectangles of `new` in `region` that differ from `old` moved as the
-/// region says, top to bottom. Rows with nothing in `old` to come from,
-/// in the region, differ.
+/// region says, top to bottom. Rows with nothing in `old` to come from
+/// differ.
 fn changed(old: &Pixels, new: &Pixels, region: &Region) -> Vec<Rect> {
     let bytes = if new.alpha { 4 } else { 3 };
     let stride = new.width as usize * bytes;
@@ -934,11 +892,10 @@ fn changed(old: &Pixels, new: &Pixels, region: &Region) -> Vec<Rect> {
     let mut strips: Vec<Rect> = Vec::new();
     // The strip being grown: first row, last row, and the columns it spans.
     let mut open: Option<(u32, u32, u32, u32)> = None;
-    for y in region.y.clone() {
+    for y in 0..new.height {
         let row = &new.data[y as usize * stride..][left..right];
         let from = y as i64 + region.shift;
-        // Only rows of the region came with it (see `Placement::moved`).
-        let span = if (region.y.start as i64..region.y.end.min(old.height) as i64).contains(&from) {
+        let span = if (0..old.height as i64).contains(&from) {
             let before = &old.data[from as usize * stride..][left..right];
             // Most rows are the same, and comparing them whole is quickest.
             (row != before).then(|| row.iter().zip(before).position(|(a, b)| a != b).unwrap_or(0)).map(|first| {
@@ -1035,7 +992,7 @@ pub(crate) mod tests {
     }
 
     fn whole_page(shift: i64) -> Vec<Region> {
-        vec![Region::columns(0..8, shift, 40)]
+        vec![Region { x: 0..8, shift }]
     }
 
     #[test]
@@ -1066,7 +1023,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             find_regions(&at(3), &at(8), 40, 4, 18),
-            vec![Region::columns(0..4, 0, 40), Region::columns(4..18, 5, 40)]
+            vec![Region { x: 0..4, shift: 0 }, Region { x: 4..18, shift: 5 }]
         );
     }
 
@@ -1092,7 +1049,7 @@ pub(crate) mod tests {
         let (old, mut new) = (page(10), page(10));
         new.data[20 * 24 + 3 * 3 + 2] ^= 1;
         assert_eq!(changed(&old, &new, &whole_page(0)[0]), vec![Rect { x: 3, y: 20, width: 1, height: 1 }]);
-        assert_eq!(changed(&old, &new, &Region::columns(4..8, 0, 40)), vec![]);
+        assert_eq!(changed(&old, &new, &Region { x: 4..8, shift: 0 }), vec![]);
         assert!(changed(&old, &old, &whole_page(0)[0]).is_empty());
     }
 
@@ -1100,7 +1057,7 @@ pub(crate) mod tests {
     fn placements_move_and_are_cut() {
         let placement =
             Placement { image: 1, id: 1, z: 0, from: Rect { x: 2, y: 4, width: 6, height: 30 }, x: 2, y: 10 };
-        let moved = |x: std::ops::Range<u32>, shift| placement.moved(&Region::columns(x, shift, 40), 40);
+        let moved = |x: std::ops::Range<u32>, shift| placement.moved(&Region { x, shift }, 40);
         assert_eq!(moved(0..8, 0), Some(placement));
         // Up 15: its top 5 rows go off the page.
         assert_eq!(
@@ -1320,37 +1277,6 @@ pub(crate) mod tests {
                 // Back up over rows seen before: placed again, not sent.
                 assert!(!String::from_utf8_lossy(&out).contains("a=T"), "sent rows the terminal had: {sent:?}");
             }
-        }
-    }
-
-    #[test]
-    fn a_sticky_header_stays_put() {
-        // A header 8 pixels tall that stays while the page under it
-        // scrolls: only the rows that come into view are sent.
-        let (cols, rows, cell) = (4u16, 30u16, (4u32, 4u32));
-        let (width, height) = (16, 120);
-        let frame = |scrolled: u32| {
-            frame(width, height, |x, y| match y {
-                0..8 => 200 + x as u8,
-                _ => ((y + scrolled) * 13 % 256 + x * 3) as u8,
-            })
-        };
-        let (mut layers, mut screen) = (Layers::default(), Screen::default());
-        let mut out = Vec::new();
-        layers.draw(&mut out, &encode(&frame(0)), cols, rows, cell, 2).unwrap();
-        screen.feed(&out, cell);
-        for (before, scrolled) in [(0, 5), (5, 10), (10, 17)] {
-            let new = frame(scrolled);
-            let mut out = Vec::new();
-            let sent = layers.draw(&mut out, &encode(&new), cols, rows, cell, 2).unwrap();
-            screen.feed(&out, cell);
-            assert!(screen.page(2, cell, width, height) == new.data, "{sent:?}");
-            assert_eq!(sent, Sent::Strips { shift: scrolled as i64 - before, strips: 1 });
-            // The one strip is at the bottom: rows 2 and 3 of the screen
-            // (the header) get nothing new.
-            let text = String::from_utf8(out).unwrap();
-            assert!(!text.contains("\x1b[2;1H\x1b_Ga=T") && !text.contains("\x1b[3;1H\x1b_Ga=T"), "{text:?}");
-            nothing_left_behind(&layers, &screen);
         }
     }
 

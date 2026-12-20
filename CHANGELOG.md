@@ -12,15 +12,9 @@ Notable changes to kb. The format follows
   where it is, not where it was seconds ago. A page that animates by itself
   (an advertisement) is drawn less often on such a link, leaving it to
   what you do.
-- A sticky header, or a bar fixed to the bottom of the page, is no longer
-  sent again with every step of a scroll.
 - Arrow keys and Page Down scroll in one step, not an animation: held over
   a slow link, the animations queued up, and the page came to rest seconds
   after the key.
-- The page's scale follows the terminal's cells: 2 if a cell is 24 pixels
-  tall or more, else 1. It was 2 on any Mac, which on a 1x display, or a
-  terminal reached from one, laid pages out at half the pane's width.
-  `--scale` still sets it.
 - The logo, and the light that circles it while the first page loads, are
   drawn in sixel too: in Windows Terminal, where there was only a black
   pane until the page came.

@@ -46,8 +46,7 @@ usage: kb [--name NAME] [--headless] [--scale N] [--dark | --light] [--devtools]
        kb skill install    teach coding agents to preview their work in kb
        kb bench [URL]      time each way of getting frames to this terminal
 
-  --scale N        device pixels per CSS pixel (default 2 if the terminal's
-                   cells are 24 pixels tall or more, else 1)
+  --scale N        device pixels per CSS pixel (default 2 on macOS, 1 elsewhere)
   --dark, --light  tell pages which colour scheme you prefer (default: follow
                    the terminal's background)
   --devtools       serve Chrome DevTools on a local port, so F12 can open it;
@@ -113,7 +112,6 @@ fn main() {
     let mut options = app::Options {
         url: None,
         scale: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
-        scale_given: false,
         devtools: false,
         dark: None,
         name: None,
@@ -146,7 +144,7 @@ fn main() {
             "--scale" => {
                 let scale = args.next().and_then(|s| s.parse::<f64>().ok());
                 match scale.filter(|s| s.is_finite() && *s > 0.0) {
-                    Some(scale) => (options.scale, options.scale_given) = (scale, true),
+                    Some(scale) => options.scale = scale,
                     None => usage_error("--scale needs a positive number"),
                 }
             }
