@@ -32,7 +32,11 @@ use std::time::{Duration, Instant};
 use windows::{pipe, Process as Child};
 
 /// How long Chrome gets to start and answer kb before kb gives up on it.
-const STARTUP: Duration = Duration::from_secs(20);
+/// Generous: a cold start on a slow machine (a CI runner, a first run with
+/// Windows Defender scanning the new profile) took more than 20 s, and the
+/// limit is only there so that one stuck for good (on macOS, waiting for
+/// the keychain) is reported rather than waited on forever.
+const STARTUP: Duration = Duration::from_secs(60);
 
 /// What the app needs to hear about from the page.
 pub enum PageEvent {
