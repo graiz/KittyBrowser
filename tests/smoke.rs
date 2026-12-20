@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 const KB: &str = env!("CARGO_BIN_EXE_kb");
 
-/// How long one kb command may take before the test gives up on it.
-const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+/// How long one kb command may take before the test gives up on it: more
+/// than kb gives Chrome to start (`STARTUP`), so that a slow start is
+/// reported by kb, saying why.
+const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
 /// How long a kb that was told to quit, or killed, may take to be gone,
 /// its browser too.

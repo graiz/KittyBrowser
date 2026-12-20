@@ -633,7 +633,7 @@ answers. Nobody sees a headless kb that is forgotten, so it quits after ten
 minutes without a command (`kb list` asking its status doesn't count), unless
 `KB_HEADLESS_IDLE=0`. If Chrome never starts to load the first page, it
 stops and says why rather than leave every command to time out; and
-`Chrome::launch` stops a Chrome that hasn't answered within 20 s of starting,
+`Chrome::launch` stops a Chrome that hasn't answered within 60 s of starting,
 as one on macOS can when it waits for the keychain.
 
 Numbers are reused as soon as a kb closes, so each run also gets an id, its

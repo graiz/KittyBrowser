@@ -6,6 +6,9 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- Chrome gets 60 seconds to start, not 20, before kb gives up on it: a cold
+  start on a slow machine could take longer, and kb stopped a Chrome that
+  would have come up.
 - Scrolling over a slow link (ssh, or Rex showing kb on another machine)
   keeps up. Each frame asks the terminal to say when it has it, and the
   next waits for that rather than piling up behind it, so the page shows
