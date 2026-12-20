@@ -611,6 +611,10 @@ impl Chrome {
             // Otherwise navigator.webdriver is true, which some sites take
             // as a robot and answer with a captcha.
             .arg("--disable-blink-features=AutomationControlled")
+            // Keys scroll in one step, not an animation of many frames:
+            // over a slow link a held arrow key queued up seconds of them.
+            // The wheel is smoothed by kb (see `scroll`).
+            .arg("--disable-smooth-scrolling")
             .args(extension_args(extensions_allowed(std::env::var("KB_EXTENSIONS").ok().as_deref())))
             .args(if devtools {
                 &["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"][..]

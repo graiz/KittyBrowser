@@ -308,6 +308,31 @@ at about a third of a core; 2 frames a second and a quarter of a core when
 the pane isn't focused. What is left is Chrome drawing the animation, which
 it does whether or not anyone takes the frames.
 
+**A slow terminal** (`link.rs`). A write returns once the pty has the
+bytes, but between kb and the screen there can be much more: ssh's window,
+a network, or a terminal like Rex that forwards to a client elsewhere and
+reads the pty only as fast as that client keeps up (it stopped reading for
+up to 5 seconds while it sent CNN's pictures over Tailscale). Each held
+frames kb took for drawn, and over a slow link they queued seconds deep.
+So each frame ends with a status request (`CSI 5 n`), which a terminal
+answers once it has acted on everything before it, and a new frame waits
+for the answers: two frames may be on their way while the terminal
+usually answers within 100 ms, one when it is slower. The next frame
+drawn is then the latest, not one from seconds ago. A page left alone (an
+animation, an advertisement) gets a frame at most every four of the
+terminal's usual answer times (the median of the last five), so it leaves
+most of a slow link to what the user does. A terminal that hasn't
+answered the first request in 3 seconds is drawn to as before, until an
+answer comes after all; an answer 5 seconds late is taken as lost, and
+two lost in a row stop the asking. Before kb lends the terminal to an
+editor, and before it quits, it waits for the answers still to come, so
+they don't reach the editor or the shell as typed text. Terminal
+multiplexers (tmux, screen) answer status requests themselves, at once,
+so behind one the link looks fast and nothing is held back.
+
+On a fast link nothing changes but what the requests cost: a few bytes a
+frame.
+
 Chrome's 50 ms is now most of a frame, and it is frame pacing, not encoding.
 `--disable-frame-rate-limit` cuts it to about 20 ms (try it with
 `KB_CHROME_ARGS`), but Chrome then draws as fast as it can: a page that
@@ -443,7 +468,7 @@ A trackpad drawn slowly down gives a tick every 100 to 140 ms, and sent as
 they came, each moved the page a whole row (14 CSS pixels) in the next
 frame: the page jumped a row at a time, seven to ten times a second, while
 the finger moved smoothly. It wasn't latency (Chrome showed each scroll
-within 20 ms) but resolution. Three things make it follow the finger:
+within 20 ms) but resolution. These make it follow the finger:
 
 - **The glide** (`Glide`). Each tick is taken as a point the finger
   passed. The page goes to it, and on from it at the speed the ticks have
@@ -482,6 +507,11 @@ within 20 ms) but resolution. Three things make it follow the finger:
   wakes it (`Msg::Written`) to draw the latest, not each that came
   meanwhile. Leaving waits for the writer at most a second, so a terminal
   that has stopped reading can't keep kb from quitting.
+
+- **Keys.** Chrome is started with `--disable-smooth-scrolling`, so an
+  arrow key or Page Down scrolls in one step instead of an animation of
+  many frames; held, those animations queued behind each other, and over a
+  slow link the page came to rest a second or two after the key.
 
 Replaying the same recorded trackpad scroll on a news site, in Rex on the
 same Mac, slow drags only:

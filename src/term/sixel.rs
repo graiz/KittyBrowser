@@ -262,8 +262,8 @@ fn encode(
                 if over.alpha && (0..over.width as i64).contains(&dx) && (0..over.height as i64).contains(&dy) {
                     let at = (dy as usize * over.width as usize + dx as usize) * 4;
                     let a = over.data[at + 3] as u32;
-                    for c in 0..3 {
-                        rgb[c] = ((over.data[at + c] as u32 * a + rgb[c] as u32 * (255 - a)) / 255) as u8;
+                    for (c, value) in rgb.iter_mut().enumerate() {
+                        *value = ((over.data[at + c] as u32 * a + *value as u32 * (255 - a)) / 255) as u8;
                     }
                 }
             }

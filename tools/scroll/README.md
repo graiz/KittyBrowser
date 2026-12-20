@@ -41,3 +41,25 @@ was found.
 
 Run each case at least twice: a busy terminal or network can stall a run
 for a second or more, and the page's own animations differ between runs.
+
+## A slow link
+
+`slowlink.py` runs kb behind a link of a given speed and latency, as a
+terminal reached over ssh, or one that forwards to a client elsewhere (Rex
+over the network), looks from kb's side. It replays wheel ticks and keys
+(`down`, `pageup` and so on) from the same kind of file, passes the user's
+typing on even while output waits, and writes the same log as `relay.py`:
+
+```sh
+RATE=250000 DELAY=30 REPLAY=scenario.tsv INJECT=run.inject \
+  KB_TRACE=run.tsv KB_TRANSFER=pty \
+  python3 tools/scroll/slowlink.py run.log -- kb https://example.com
+python3 tools/scroll/score.py run.tsv run.log 0 run.inject
+```
+
+`RATE` is bytes a second (250000 is 2 Mbit/s), `DELAY` milliseconds one
+way, and `BUFFER` the bytes in flight before kb's writes wait (64 KB).
+`KB_TRANSFER=pty` keeps frames on the pty: by file, the terminal would read
+their pixels from disk, past the link. `score.py` takes keys in the inject
+file as no ticks.
+

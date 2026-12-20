@@ -114,6 +114,9 @@ pub enum Event {
         id: u32,
         ok: bool,
     },
+    /// Reply to a status request (`CSI 5 n`): the terminal has read and
+    /// acted on everything sent before it.
+    Status,
     /// Reply to an OSC 10 or 11 query: the terminal's text (10) or
     /// background (11) colour.
     Color {
@@ -360,6 +363,9 @@ fn csi(body: &str, last: u8) -> Option<Event> {
     }
     if body.is_empty() && matches!(last, b'I' | b'O') {
         return Some(Event::Focus(last == b'I'));
+    }
+    if body == "0" && last == b'n' {
+        return Some(Event::Status);
     }
     if body.starts_with('?') {
         // A reply to some other query, such as the keyboard protocol's.
@@ -646,6 +652,7 @@ mod tests {
     #[test]
     fn query_replies() {
         assert_eq!(parse(b"\x1b[6;34;16t"), [Event::CellSize { width: 16, height: 34 }]);
+        assert_eq!(parse(b"\x1b[0n"), [Event::Status]);
         assert_eq!(parse(b"\x1b[?1016;1$y"), [Event::PixelMouse(true)]);
         assert_eq!(parse(b"\x1b[?1016;0$y"), [Event::PixelMouse(false)]);
         assert_eq!(parse(b"\x1b[I\x1b[O"), [Event::Focus(true), Event::Focus(false)]);

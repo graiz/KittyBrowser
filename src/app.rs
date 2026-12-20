@@ -237,6 +237,8 @@ fn picked(lines: &[String]) -> String {
 /// Set while an editor has the terminal, so that the input thread leaves
 /// the keys typed to it alone.
 static INPUT_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Answers to status requests the input thread has read, in all.
+static ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The page's HTML as it is now, with its doctype, for View source.
 const SOURCE: &str = "(document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '') + \
@@ -324,6 +326,9 @@ enum Msg {
     ChromeClosed,
     /// The terminal has taken the last frame drawn (see `term::reached`).
     Written,
+    /// The terminal answered a status request (see `link`), when the input
+    /// thread read it: the main loop may be busy a while before it looks.
+    Answered(Instant),
 }
 
 /// Where the wheel was turned, in page pixels, and the keys held.
@@ -542,6 +547,11 @@ struct App {
     undrawn: Undrawn,
     /// Where the last frame drawn ends in what was written to the terminal.
     drawn_mark: u64,
+    /// How fast frames reach the terminal; a frame waits for the last.
+    link: crate::link::Link,
+    /// Answers to status requests the main loop has handled, of `ANSWERS`
+    /// read: the rest are on their way to it (see `await_answers`).
+    handled: u64,
     /// When Chrome was last told it may send another frame.
     last_ack: Instant,
     /// Mouse buttons held, as a DevTools mask.
@@ -694,7 +704,14 @@ fn browse(
                         if let Event::Mouse(Mouse { kind: MouseKind::Wheel(dx, dy), x, y, .. }) = &event {
                             crate::trace::event("tick", format_args!("{dx}\t{dy}\t{x},{y}\t{n} bytes"));
                         }
-                        if input.send(Msg::Term(event)).is_err() {
+                        let message = match event {
+                            Event::Status => {
+                                ANSWERS.fetch_add(1, Ordering::SeqCst);
+                                Msg::Answered(Instant::now())
+                            }
+                            event => Msg::Term(event),
+                        };
+                        if input.send(message).is_err() {
                             return;
                         }
                     }
@@ -784,6 +801,8 @@ fn browse(
         glided: Instant::now(),
         undrawn: Undrawn::default(),
         drawn_mark: 0,
+        link: crate::link::Link::default(),
+        handled: 0,
         last_ack: Instant::now(),
         buttons: 0,
         last_press: None,
@@ -868,9 +887,19 @@ fn browse(
         if app.agent_last.is_some() {
             wait = wait.min(cursor::FRAME_GAP);
         }
-        // A drawing held back for the terminal goes as soon as it can.
-        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
+        // A drawing held back for the terminal goes as soon as it can: a
+        // frame once the terminal has answered for the last (see `link`).
+        if app.drawable(Instant::now()) {
             wait = Duration::ZERO;
+        }
+        // An answer overdue is given up now, whether or not a frame waits
+        // to be drawn: left waiting, it would wake the loop at once, and
+        // again, for as long as the page stays still.
+        if app.link.next_due().is_some_and(|due| due <= Instant::now()) {
+            app.link.ready(Instant::now());
+        }
+        if let Some(due) = app.link.next_due() {
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(wait) {
             Ok(message) => messages.push(message),
@@ -977,6 +1006,11 @@ fn browse(
                         app.chrome.insert_text(&text);
                     }
                 }
+                Msg::Answered(at) => {
+                    app.handled += 1;
+                    app.link.answered(at);
+                }
+                Msg::Term(Event::Status) => {}
                 Msg::Term(Event::CellSize { width, height }) => {
                     log(format_args!("terminal reports cell {width}x{height}"));
                     if app.reported_cell != Some((width, height)) {
@@ -1181,6 +1215,9 @@ fn browse(
             }
         }
         if let Some(result) = quit {
+            // Answers still on their way would reach the shell as typed
+            // text once kb has gone.
+            app.await_answers();
             break result;
         }
         redraw |= app.sync_questions();
@@ -1263,8 +1300,10 @@ fn browse(
         // latest frame, not every frame that came meanwhile.
         app.undrawn.frame |= new_frame;
         app.undrawn.other |= redraw;
-        if (app.undrawn.frame || app.undrawn.other) && term::reached(app.drawn_mark) {
-            let Undrawn { frame, .. } = std::mem::take(&mut app.undrawn);
+        if app.drawable(Instant::now()) {
+            let frame = app.undrawn.frame && app.link.ready(Instant::now());
+            app.undrawn.other = false;
+            app.undrawn.frame &= !frame;
             app.draw(frame);
             if frame {
                 app.drawn_mark = term::mark();
@@ -1314,6 +1353,23 @@ impl App {
         }
     }
 
+    /// Whether what waits to be drawn can be now: the terminal has taken
+    /// the last drawing, and a new frame waits too for the terminal to
+    /// have shown the frames before it.
+    fn drawable(&mut self, now: Instant) -> bool {
+        let wanted = self.undrawn.other || (self.undrawn.frame && self.link.ready(now));
+        wanted && term::reached(self.drawn_mark)
+    }
+
+    /// End `out`, a drawing, with a status request, to know when the
+    /// terminal has it (see `link`): not while the terminal is lent, whose
+    /// program would get the answer.
+    fn ask(&mut self, out: &mut Vec<u8>) {
+        if !term::lent() && self.link.sent(Instant::now()) {
+            out.extend_from_slice(crate::link::QUERY);
+        }
+    }
+
     /// The least time between frames from Chrome. None while someone is
     /// using the page; otherwise a page that moves by itself gets ten frames
     /// a second, or two if the pane isn't the one in use, and Chrome is
@@ -1322,9 +1378,9 @@ impl App {
         if self.last_input.elapsed() < ACTIVE {
             Duration::ZERO
         } else if self.focused {
-            IDLE_GAP
+            IDLE_GAP.max(self.link.idle_gap())
         } else {
-            UNFOCUSED_GAP
+            UNFOCUSED_GAP.max(self.link.idle_gap())
         }
     }
 
@@ -1970,6 +2026,9 @@ impl App {
         self.render_modal(&mut out);
         self.render_tip(&mut out, tip);
         out.extend_from_slice(b"\x1b[?2026l");
+        if frame {
+            self.ask(&mut out);
+        }
         term::write(&out);
         if frame {
             crate::trace::event("written", format_args!("{} bytes\t{}", out.len(), term::mark()));
@@ -2517,6 +2576,7 @@ impl App {
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
             .unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "vi" }.to_owned());
+        self.await_answers();
         INPUT_PAUSED.store(true, Ordering::SeqCst);
         term::leave();
         term::lend(true);
@@ -2560,7 +2620,28 @@ impl App {
         }
     }
 
+    /// Wait a moment for the answers to status requests still to come, so
+    /// that they reach kb rather than the program the terminal is lent to,
+    /// as keys it didn't type.
+    ///
+    /// Only for the frames the link still waits on (not those given up as
+    /// lost), less the answers read and not yet handled; and as long as
+    /// the link takes to answer for them, within limits.
+    fn await_answers(&mut self) {
+        let start = Instant::now();
+        let waiting = self.link.waiting() as u64;
+        let most = self.link.drain_time().clamp(Duration::from_millis(300), Duration::from_secs(2));
+        while waiting > 0
+            && ANSWERS.load(Ordering::SeqCst).saturating_sub(self.handled) < waiting
+            && start.elapsed() < most
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.link.forget();
+    }
+
     fn take_terminal_back(&mut self) {
+        self.link.forget();
         term::lend(false);
         let _ = term::enter();
         INPUT_PAUSED.store(false, Ordering::SeqCst);

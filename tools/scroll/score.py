@@ -50,7 +50,8 @@ log = [l.split() for l in open(sys.argv[2])] if len(sys.argv) > 3 else []
 ticks = [(t, int(d[0]), int(d[1])) for t, kind, d in events if kind == "tick"]
 if len(sys.argv) > 4:
     typed = [l.rstrip("\n").split("\t") for l in open(sys.argv[4])]
-    ticks = [(float(f[0]) + skew, int(f[1]), int(f[2])) for f in typed if len(f) == 3]
+    # Keys typed in by slowlink.py are no ticks.
+    ticks = [(float(f[0]) + skew, int(f[1]), int(f[2])) for f in typed if len(f) == 3 and f[1] != "key"]
 if not ticks:
     sys.exit("no ticks in the trace")
 

@@ -6,6 +6,15 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- Scrolling over a slow link (ssh, or Rex showing kb on another machine)
+  keeps up. Each frame asks the terminal to say when it has it, and the
+  next waits for that rather than piling up behind it, so the page shows
+  where it is, not where it was seconds ago. A page that animates by itself
+  (an advertisement) is drawn less often on such a link, leaving it to
+  what you do.
+- Arrow keys and Page Down scroll in one step, not an animation: held over
+  a slow link, the animations queued up, and the page came to rest seconds
+  after the key.
 - The logo, and the light that circles it while the first page loads, are
   drawn in sixel too: in Windows Terminal, where there was only a black
   pane until the page came.

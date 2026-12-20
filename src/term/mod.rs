@@ -75,6 +75,12 @@ pub fn drawable(text: &str) -> String {
 /// working, and what it would draw is dropped.
 static LENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the terminal is lent to another program, which then has it:
+/// what kb writes is dropped.
+pub fn lent() -> bool {
+    LENT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Lend the terminal to another program, or take it back.
 pub fn lend(lent: bool) {
     if lent {
