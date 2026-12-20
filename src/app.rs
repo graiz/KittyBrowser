@@ -552,9 +552,9 @@ struct App {
     drawn_mark: u64,
     /// How fast frames reach the terminal; a frame waits for the last.
     link: crate::link::Link,
-    /// Status requests sent, counted against `ANSWERS` from when the
-    /// terminal was last lent (see `await_answers`).
-    queries: u64,
+    /// Answers to status requests the main loop has handled, of `ANSWERS`
+    /// read: the rest are on their way to it (see `await_answers`).
+    handled: u64,
     /// When Chrome was last told it may send another frame.
     last_ack: Instant,
     /// Mouse buttons held, as a DevTools mask.
@@ -810,7 +810,7 @@ fn browse(
         undrawn: Undrawn::default(),
         drawn_mark: 0,
         link: crate::link::Link::default(),
-        queries: 0,
+        handled: 0,
         last_ack: Instant::now(),
         buttons: 0,
         last_press: None,
@@ -899,6 +899,12 @@ fn browse(
         // frame once the terminal has answered for the last (see `link`).
         if app.drawable(Instant::now()) {
             wait = Duration::ZERO;
+        }
+        // An answer overdue is given up now, whether or not a frame waits
+        // to be drawn: left waiting, it would wake the loop at once, and
+        // again, for as long as the page stays still.
+        if app.link.next_due().is_some_and(|due| due <= Instant::now()) {
+            app.link.ready(Instant::now());
         }
         if let Some(due) = app.link.next_due() {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
@@ -1008,7 +1014,10 @@ fn browse(
                         app.chrome.insert_text(&text);
                     }
                 }
-                Msg::Answered(at) => app.link.answered(at),
+                Msg::Answered(at) => {
+                    app.handled += 1;
+                    app.link.answered(at);
+                }
                 Msg::Term(Event::Status) => {}
                 Msg::Term(Event::CellSize { width, height }) => {
                     log(format_args!("terminal reports cell {width}x{height}"));
@@ -1366,7 +1375,6 @@ impl App {
     fn ask(&mut self, out: &mut Vec<u8>) {
         if !term::lent() && self.link.sent(Instant::now()) {
             out.extend_from_slice(crate::link::QUERY);
-            self.queries += 1;
         }
     }
 
@@ -2624,16 +2632,19 @@ impl App {
     /// that they reach kb rather than the program the terminal is lent to,
     /// as keys it didn't type.
     ///
-    /// As long as the link takes to answer for what is on its way (frames
-    /// are paced so that is little), within limits. Answers lost earlier
-    /// are not waited for again: the count starts afresh each time.
+    /// Only for the frames the link still waits on (not those given up as
+    /// lost), less the answers read and not yet handled; and as long as
+    /// the link takes to answer for them, within limits.
     fn await_answers(&mut self) {
         let start = Instant::now();
+        let waiting = self.link.waiting() as u64;
         let most = self.link.drain_time().clamp(Duration::from_millis(300), Duration::from_secs(2));
-        while ANSWERS.load(Ordering::SeqCst) < self.queries && start.elapsed() < most {
+        while waiting > 0
+            && ANSWERS.load(Ordering::SeqCst).saturating_sub(self.handled) < waiting
+            && start.elapsed() < most
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.queries = ANSWERS.load(Ordering::SeqCst);
         self.link.forget();
     }
 

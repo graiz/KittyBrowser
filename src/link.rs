@@ -153,6 +153,11 @@ impl Link {
         crate::trace::event("answer", format_args!("none: {why}"));
     }
 
+    /// How many frames are on their way, their answers still to come.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// The terminal was lent to another program (an editor), which has
     /// read or will read any answers still to come: nothing is waiting.
     pub fn forget(&mut self) {
