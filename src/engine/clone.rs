@@ -17,6 +17,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 /// Where the clones are, in kb's data folder.
 const FOLDER: &str = "browsers";
@@ -109,13 +110,18 @@ fn bundles_inside(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 }
 
 /// kb's clone of `app` in `folder`, made now if there isn't one for this
-/// version of the app; older clones are deleted while kb starts.
+/// version of the app; older clones of it are deleted while kb starts.
 fn clone(app: &Path, folder: &Path) -> Result<PathBuf, String> {
     let app = app.canonicalize().map_err(|e| format!("finding {}: {e}", app.display()))?;
     let name = app.file_name().ok_or("the app has no name")?.to_owned();
-    let plist = std::fs::read(app.join("Contents/Info.plist")).map_err(|e| format!("reading its Info.plist: {e}"))?;
+    let plist_path = app.join("Contents/Info.plist");
+    let plist = std::fs::read(&plist_path).map_err(|e| format!("reading its Info.plist: {e}"))?;
     let stem = Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned();
-    let key = format!("{stem}-{:016x}", fnv(&[app.as_os_str().as_bytes(), &plist]));
+    // Named for where the app is and for its version, so that a kb running
+    // another copy of the same browser (in ~/Applications, say) never takes
+    // this one for an old version of its own.
+    let place = format!("{stem}-{:016x}-", fnv(&[app.as_os_str().as_bytes()]));
+    let key = format!("{place}{:016x}", fnv(&[&plist]));
     crate::files::private_dir(folder)?;
     let done = folder.join(&key);
     let copy = done.join(&name);
@@ -126,19 +132,39 @@ fn clone(app: &Path, folder: &Path) -> Result<PathBuf, String> {
         let making = folder.join(format!(".{key}.{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&making);
         std::fs::create_dir(&making).map_err(|e| format!("creating {}: {e}", making.display()))?;
-        let result = clonefile(&app, &making.join(&name)).and_then(|()| match std::fs::rename(&making, &done) {
-            Ok(()) => Ok(()),
-            // Another kb finished the same clone first.
-            Err(_) if copy.join("Contents/Info.plist").is_file() => Ok(()),
-            Err(e) => Err(format!("renaming the clone: {e}")),
-        });
+        let result = clonefile(&app, &making.join(&name))
+            .and_then(|()| {
+                // An app updated while it was cloned could be part old and
+                // part new, under the old version's name.
+                match std::fs::read(&plist_path) {
+                    Ok(now) if now == plist => Ok(()),
+                    _ => Err("the app changed while kb cloned it".to_owned()),
+                }
+            })
+            .and_then(|()| {
+                // What's left of a clone whose deleting was cut short.
+                if done.exists() && !copy.join("Contents/Info.plist").is_file() {
+                    let _ = std::fs::remove_dir_all(&done);
+                }
+                match std::fs::rename(&making, &done) {
+                    Ok(()) => Ok(()),
+                    // Another kb finished the same clone first.
+                    Err(_) if copy.join("Contents/Info.plist").is_file() => Ok(()),
+                    Err(e) => Err(format!("renaming the clone: {e}")),
+                }
+            });
         if result.is_err() || making.exists() {
             let _ = std::fs::remove_dir_all(&making);
         }
         result?;
     }
-    let (folder, keep, stem) = (folder.to_owned(), key, stem);
-    std::thread::spawn(move || sweep(&folder, &stem, &keep));
+    // Marked as just used, so that another kb sweeping in the moment before
+    // this one starts the browser from it leaves it alone.
+    if let Ok(dir) = std::fs::File::open(&done) {
+        let _ = dir.set_modified(SystemTime::now());
+    }
+    let folder = folder.to_owned();
+    std::thread::spawn(move || sweep(&folder, &place, &key));
     Ok(copy)
 }
 
@@ -151,66 +177,87 @@ fn clonefile(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Delete the clones of the app named `stem` other than `keep`, and clones
-/// left half made, unless a process runs from them.
-fn sweep(folder: &Path, stem: &str, keep: &str) {
+/// Delete the clones of the same app (their names start with `place`) other
+/// than `keep`, and clones left half made, unless a process runs from them
+/// or a kb has just chosen them. Without the list of processes, nothing.
+fn sweep(folder: &Path, place: &str, keep: &str) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
-    let running = running_programs();
+    let Some(running) = running_programs() else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !stale(&name, stem, keep, alive) {
+        if !stale(&name, place, keep, alive) {
             continue;
         }
-        let Ok(path) = entry.path().canonicalize() else {
+        // A real folder, not a link to something kb should never delete.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|when| when.elapsed().map_or(true, |age| age < RECENT));
+        let Ok(real) = path.canonicalize() else {
             continue;
         };
-        if running.iter().any(|program| program.starts_with(&path)) {
+        if recent || running.iter().any(|program| program.starts_with(&real)) {
             continue;
         }
         let _ = std::fs::remove_dir_all(&path);
     }
 }
 
+/// How long a clone a kb has chosen is kept whatever runs from it: long
+/// enough for that kb to start the browser.
+const RECENT: Duration = Duration::from_secs(120);
+
 /// Whether the entry `name` in the clones' folder is one to delete: a clone
-/// of `stem` that isn't `keep`, or a half-made one whose kb has gone.
-fn stale(name: &str, stem: &str, keep: &str, alive: impl Fn(i32) -> bool) -> bool {
+/// of the app at `place` that isn't `keep`, or a half-made one whose kb has
+/// gone.
+fn stale(name: &str, place: &str, keep: &str, alive: impl Fn(i32) -> bool) -> bool {
     if let Some(making) = name.strip_prefix('.') {
         return making
             .rsplit_once('.')
             .and_then(|(_, pid)| pid.parse::<i32>().ok())
-            .is_some_and(|pid| pid != std::process::id() as i32 && !alive(pid));
+            .is_some_and(|pid| pid > 0 && pid != std::process::id() as i32 && !alive(pid));
     }
     name != keep
-        && name
-            .strip_prefix(stem)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        && name.strip_prefix(place).is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
-/// The programs of every process running, by their paths.
-fn running_programs() -> Vec<PathBuf> {
+/// The programs of every process running, by their paths; `None` if the
+/// list can't be had, which must not read as nothing running.
+fn running_programs() -> Option<Vec<PathBuf>> {
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if count <= 0 {
-        return Vec::new();
+        return None;
     }
     // Room for processes started since.
     let mut pids = vec![0 as libc::pid_t; count as usize + 64];
     let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    pids.truncate(count.max(0) as usize);
+    if count <= 0 {
+        return None;
+    }
+    pids.truncate(count as usize);
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    pids.iter()
+    let programs: Vec<PathBuf> = pids
+        .iter()
         .filter_map(|&pid| {
             let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
             (len > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..len as usize])))
         })
-        .collect()
+        .collect();
+    // kb itself is one, so an empty list means the paths couldn't be read.
+    (!programs.is_empty()).then_some(programs)
 }
 
 fn fnv(parts: &[&[u8]]) -> u64 {
@@ -245,29 +292,30 @@ mod tests {
     #[test]
     fn old_clones_and_abandoned_ones_are_stale() {
         let dead = |_| false;
-        let keep = "Microsoft Edge-0123456789abcdef";
-        assert!(!stale(keep, "Microsoft Edge", keep, dead));
-        assert!(stale("Microsoft Edge-fedcba9876543210", "Microsoft Edge", keep, dead));
-        // Another browser's clone, or something that isn't a clone.
-        assert!(!stale("Google Chrome-fedcba9876543210", "Microsoft Edge", keep, dead));
-        assert!(!stale("Microsoft Edge-notahash", "Microsoft Edge", keep, dead));
-        assert!(!stale("Microsoft Edge Beta-fedcba9876543210", "Microsoft Edge", keep, dead));
+        let place = "Microsoft Edge-1111111111111111-";
+        let keep = "Microsoft Edge-1111111111111111-0123456789abcdef";
+        assert!(!stale(keep, place, keep, dead));
+        assert!(stale("Microsoft Edge-1111111111111111-fedcba9876543210", place, keep, dead));
+        // The same browser elsewhere, another browser, or not a clone.
+        assert!(!stale("Microsoft Edge-2222222222222222-fedcba9876543210", place, keep, dead));
+        assert!(!stale("Google Chrome-1111111111111111-fedcba9876543210", place, keep, dead));
+        assert!(!stale("Microsoft Edge-1111111111111111-notahash", place, keep, dead));
         // Half made: deleted once its kb has gone.
-        assert!(stale(".Microsoft Edge-fedcba9876543210.99999", "Microsoft Edge", keep, dead));
-        assert!(!stale(".Microsoft Edge-fedcba9876543210.99999", "Microsoft Edge", keep, |_| true));
-        assert!(!stale(".DS_Store", "Microsoft Edge", keep, dead));
+        assert!(stale(".Microsoft Edge-1111111111111111-fedcba9876543210.99999", place, keep, dead));
+        assert!(!stale(".Microsoft Edge-1111111111111111-fedcba9876543210.99999", place, keep, |_| true));
+        assert!(!stale(".Microsoft Edge-1111111111111111-fedcba9876543210.0", place, keep, dead));
+        assert!(!stale(".DS_Store", place, keep, dead));
     }
 
     #[test]
     fn running_programs_include_this_one() {
         let me = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert!(running_programs().contains(&me));
+        assert!(running_programs().unwrap().contains(&me));
     }
 
     #[test]
     fn a_new_version_is_a_new_clone() {
-        let app = b"/Applications/Microsoft Edge.app".as_slice();
-        assert_ne!(fnv(&[app, b"<string>159</string>"]), fnv(&[app, b"<string>160</string>"]));
+        assert_ne!(fnv(&[b"<string>159</string>"]), fnv(&[b"<string>160</string>"]));
         assert_ne!(fnv(&[b"ab", b"c"]), fnv(&[b"a", b"bc"]));
     }
 }

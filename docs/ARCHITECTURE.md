@@ -301,9 +301,10 @@ of its app in `~/.kittybrowser/browsers` instead. The clone has to be the
 app's own bytes: a bundle of links to it fails its signature check, and one
 with a bundle id of its own loses its helpers, which find the browser by
 Edge's or Chrome's id; either way the helpers quit. Each clone is named for
-the app and a hash of its Info.plist, so an update gets a new one; it is
-made under another name and renamed when whole, and old ones are deleted
-when no process runs from them. Starting the clone lists it with
+where the app is and a hash of its Info.plist, so an update gets a new one;
+it is made under another name and renamed when whole. Old clones of the
+same app are deleted when no process runs from them and no kb has chosen
+them in the last two minutes, and not at all when kb can't list processes. Starting the clone lists it with
 LaunchServices as a second copy of the browser, so kb takes it out again
 (`lsregister -u`). DevTools still opens the app itself.
 
