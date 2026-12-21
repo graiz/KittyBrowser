@@ -588,6 +588,12 @@ impl Chrome {
     /// 127.0.0.1, which any program on this machine can reach.
     pub fn launch(profile: &Path, scale: f64, devtools: bool) -> Result<(Chrome, Receiver), String> {
         let binary = find_binary()?;
+        // On macOS, a clone of the app, so the Dock still opens the user's own
+        // browser while kb's runs. `binary` stays the app itself, for DevTools.
+        #[cfg(target_os = "macos")]
+        let program = super::clone::runnable(&binary);
+        #[cfg(not(target_os = "macos"))]
+        let program = binary.clone();
         let pipe_error = |e| format!("creating a pipe: {e}");
         let (child_in, to_chrome) = pipe().map_err(pipe_error)?;
         let (from_chrome, child_out) = pipe().map_err(pipe_error)?;
@@ -600,10 +606,10 @@ impl Chrome {
         let mut command = match translated() {
             true => {
                 let mut arch = Command::new("/usr/bin/arch");
-                arch.args(["-arm64", "-x86_64"]).arg(&binary);
+                arch.args(["-arm64", "-x86_64"]).arg(&program);
                 arch
             }
-            false => Command::new(&binary),
+            false => Command::new(&program),
         };
         command
             .arg("--headless=new")
@@ -642,7 +648,7 @@ impl Chrome {
             });
         }
         #[cfg(unix)]
-        let child = command.spawn().map_err(|e| format!("starting {}: {e}", binary.display()))?;
+        let child = command.spawn().map_err(|e| format!("starting {}: {e}", program.display()))?;
         #[cfg(windows)]
         let child = {
             command.arg(format!(
@@ -651,7 +657,7 @@ impl Chrome {
                 child_out.as_raw_handle() as usize as u32
             ));
             windows::spawn(&command, [&child_in, &child_out])
-                .map_err(|e| format!("starting {}: {e}", binary.display()))?
+                .map_err(|e| format!("starting {}: {e}", program.display()))?
         };
         drop((child_in, child_out));
         let mut tx = Sender::new(File::from(to_chrome));
@@ -691,6 +697,10 @@ impl Chrome {
         }
         let attached = Self::attach(&mut tx, &mut rx, &binary);
         started.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if attached.is_ok() {
+            super::clone::unlist(&program);
+        }
         let Attached { target, session, window, settings, main_frame } =
             attached.map_err(|error| match stalled.load(Ordering::SeqCst) {
                 true => format!(

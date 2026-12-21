@@ -11,6 +11,7 @@ Flags and environment variables. Most people need none of them; `kb
 | `--devtools` | Serve Chrome DevTools on a port of 127.0.0.1, for F12 (any program on this machine can then reach the browser) |
 | `~/.kittybrowser/keys` | Key bindings; `kb keys` shows the format and what's bound |
 | `KB_CHROME` | The browser to run, if kb doesn't find one |
+| `KB_CLONE=0` | On macOS, run the browser's app itself rather than kb's clone of it in `~/.kittybrowser/browsers`; the Dock then can't open that browser while kb runs |
 | `KB_CHROME_ARGS` | Extra flags for Chrome, separated by spaces |
 | `KB_EXTENSIONS=1` | Let the browser load extensions; by default kb turns them off, including ones synced to a signed-in profile, and ones named with `--load-extension` in `KB_CHROME_ARGS` |
 | `KB_TRANSFER=pty` | Always send frames through the terminal, never by file |

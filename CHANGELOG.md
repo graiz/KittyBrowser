@@ -6,6 +6,13 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- On macOS, Edge or Chrome opens from the Dock while kb is running. kb ran
+  the browser's own app, and macOS took that headless copy for the app the
+  user opens, so a click in the Dock brought forward a browser with no
+  windows. kb now runs a clone of the app in `~/.kittybrowser/browsers`: on
+  APFS it takes no space and is made at once, a browser update gets a new
+  one, and old ones are deleted when no kb uses them. `KB_CLONE=0` runs the
+  app itself, as before.
 - Chrome gets 60 seconds to start, not 20, before kb gives up on it: a cold
   start on a slow machine could take longer, and kb stopped a Chrome that
   would have come up.

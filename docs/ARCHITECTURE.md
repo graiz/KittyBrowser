@@ -293,6 +293,20 @@ when Chrome answers each change. And macOS keeps windows at least 500
 wide, so a narrower viewport comes in frames 500 wide, holding the page in
 their top left; kb cuts those to the viewport (`Window::crop`).
 
+**A clone of the app** (`engine/clone.rs`). macOS knows a running app by
+where its bundle is, so kb's Chrome, started from /Applications, counted as
+the user's browser running: a click on it in the Dock brought forward the
+headless copy, which has no windows. kb runs the browser from an APFS clone
+of its app in `~/.kittybrowser/browsers` instead. The clone has to be the
+app's own bytes: a bundle of links to it fails its signature check, and one
+with a bundle id of its own loses its helpers, which find the browser by
+Edge's or Chrome's id; either way the helpers quit. Each clone is named for
+the app and a hash of its Info.plist, so an update gets a new one; it is
+made under another name and renamed when whole, and old ones are deleted
+when no process runs from them. Starting the clone lists it with
+LaunchServices as a second copy of the browser, so kb takes it out again
+(`lsregister -u`). DevTools still opens the app itself.
+
 **Pacing** (`App::frame_gap`). Chrome sends a frame, then waits for it to be
 acknowledged; kb decides when. While the page is in use (a key, the mouse,
 or a command in the last half second) every frame is acknowledged at once.
