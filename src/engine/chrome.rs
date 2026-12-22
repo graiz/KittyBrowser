@@ -699,7 +699,12 @@ impl Chrome {
         let attached = Self::attach(&mut tx, &mut rx, &binary);
         started.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
-        super::clone::unlist(&program);
+        {
+            super::clone::unlist(&program);
+            if attached.is_err() {
+                super::clone::discard(&program);
+            }
+        }
         let Attached { target, session, window, settings, main_frame } =
             attached.map_err(|error| match stalled.load(Ordering::SeqCst) {
                 true => format!(

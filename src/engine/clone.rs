@@ -46,6 +46,10 @@ pub fn runnable(binary: &Path) -> Runnable {
         Ok(runnable) => runnable,
         Err(why) => {
             log(&format!("running {} itself, not a clone: {why}", binary.display()));
+            // With no clone to keep, those made before are only taking space.
+            if let Ok(dir) = crate::data_dir() {
+                std::thread::spawn(move || sweep(&dir.join(FOLDER), ""));
+            }
             Runnable { program: binary.to_owned(), switch: None }
         }
     }
@@ -115,6 +119,28 @@ pub fn unlist(program: &Path) {
         .spawn();
     if let Ok(mut child) = child {
         std::thread::spawn(move || child.wait());
+    }
+}
+
+/// Delete the clone at `program`, which the browser didn't start from, so
+/// that the next start makes a new one: were the clone itself at fault, it
+/// would fail every time. One another kb runs from is sound, and kept.
+pub fn discard(program: &Path) {
+    let Some((app, _)) = split(program) else {
+        return;
+    };
+    let (Some(clone), Ok(dir)) = (app.parent(), crate::data_dir()) else {
+        return;
+    };
+    let folder = dir.join(FOLDER);
+    if clone.parent() != Some(folder.as_path()) {
+        return;
+    }
+    let (Some(running), Ok(real)) = (running_programs(), clone.canonicalize()) else {
+        return;
+    };
+    if !running.iter().any(|program| program.starts_with(&real)) {
+        delete(&folder, clone);
     }
 }
 
@@ -228,18 +254,22 @@ fn sweep(folder: &Path, keep: &str) {
         if !old || running.iter().any(|program| program.starts_with(&real)) {
             continue;
         }
-        // Renamed first, so that a kb never finds a clone half deleted.
-        let going = match name.starts_with('.') {
-            true => path,
-            false => {
-                let going = folder.join(format!(".{name}.{}", std::process::id()));
-                if std::fs::rename(&path, &going).is_err() {
-                    continue;
-                }
-                going
-            }
-        };
-        let _ = std::fs::remove_dir_all(&going);
+        delete(folder, &path);
+    }
+}
+
+/// Delete the clone at `path` in `folder`. It is renamed first, so that a kb
+/// never finds a clone half deleted.
+fn delete(folder: &Path, path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let going = match name.starts_with('.') {
+        true => path.to_owned(),
+        false => folder.join(format!(".{name}.{}", std::process::id())),
+    };
+    if going == path || std::fs::rename(path, &going).is_ok() {
+        if let Err(why) = std::fs::remove_dir_all(&going) {
+            log(&format!("deleting {}: {why}", going.display()));
+        }
     }
 }
 
