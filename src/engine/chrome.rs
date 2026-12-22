@@ -591,9 +591,9 @@ impl Chrome {
         // On macOS, a clone of the app, so the Dock still opens the user's own
         // browser while kb's runs. `binary` stays the app itself, for DevTools.
         #[cfg(target_os = "macos")]
-        let program = super::clone::runnable(&binary);
+        let super::clone::Runnable { program, switch } = super::clone::runnable(&binary);
         #[cfg(not(target_os = "macos"))]
-        let program = binary.clone();
+        let (program, switch) = (binary.clone(), None::<&str>);
         let pipe_error = |e| format!("creating a pipe: {e}");
         let (child_in, to_chrome) = pipe().map_err(pipe_error)?;
         let (from_chrome, child_out) = pipe().map_err(pipe_error)?;
@@ -625,6 +625,7 @@ impl Chrome {
             // over a slow link a held arrow key queued up seconds of them.
             // The wheel is smoothed by kb (see `scroll`).
             .arg("--disable-smooth-scrolling")
+            .args(switch)
             .args(extension_args(extensions_allowed(std::env::var("KB_EXTENSIONS").ok().as_deref())))
             .args(if devtools {
                 &["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"][..]
@@ -698,9 +699,7 @@ impl Chrome {
         let attached = Self::attach(&mut tx, &mut rx, &binary);
         started.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
-        if attached.is_ok() {
-            super::clone::unlist(&program);
-        }
+        super::clone::unlist(&program);
         let Attached { target, session, window, settings, main_frame } =
             attached.map_err(|error| match stalled.load(Ordering::SeqCst) {
                 true => format!(

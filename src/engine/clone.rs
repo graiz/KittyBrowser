@@ -1,17 +1,24 @@
 //! On macOS, the copy of the browser's app that kb runs.
 //!
-//! macOS knows a running app by where its bundle is. kb's Chrome, started
-//! from /Applications/Microsoft Edge.app, counts as Edge running, so a click
-//! on Edge in the Dock brings that headless copy forward, which has no
-//! windows, instead of starting the user's own Edge. So kb runs the browser
-//! from a clone of its app in kb's data folder. On APFS a clone takes no
-//! space and is made at once, and being the same bytes it keeps the app's
-//! signature, which the browser's helper processes check: a bundle of links
-//! to the app fails that check, and so does one with its own bundle id.
+//! macOS takes a program for a running app by the file it was started from.
+//! kb's browser, started from /Applications/Microsoft Edge.app, counts as
+//! Edge running, so a click on Edge in the Dock is sent to that headless
+//! copy, which has no windows, and the user's own Edge never starts. Links,
+//! hard links and other spellings of the path are the same file, so kb runs
+//! the browser from a clone of its app in kb's data folder. On APFS a clone
+//! is made at once and shares the app's blocks until the app is updated.
+//! Being the same bytes it keeps the app's signature, which the browser's
+//! helper processes check: a bundle of links to the app fails that check,
+//! and one with a bundle id of its own loses its helpers.
 //!
-//! A clone is named for the app and a hash of its Info.plist, so a browser
-//! that updates itself gets a new clone the next time kb starts. Old clones
-//! are deleted once no process runs from them.
+//! A browser also tells its updater where it is, and the last one started
+//! wins: from a clone, the updater would look after the clone and leave the
+//! user's own browser to go out of date. So kb clones only browsers it knows
+//! how to keep from doing that (`updater_switch`).
+//!
+//! A clone is named for the app and a hash of its path and Info.plist, so a
+//! browser that is updated gets a new clone the next time kb starts, which
+//! is also when clones nothing runs from are deleted.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -25,30 +32,62 @@ const FOLDER: &str = "browsers";
 const LSREGISTER: &str =
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
-/// The program to start for `binary`: the same program in kb's clone of its
-/// app, or `binary` itself where it isn't in an app, `KB_CLONE=0` says not
-/// to, or the app can't be cloned (a disk that isn't APFS, say).
-pub fn runnable(binary: &Path) -> PathBuf {
-    if std::env::var_os("KB_CLONE").is_some_and(|value| value == "0") {
-        return binary.to_owned();
-    }
-    let Some((app, inside)) = split(binary) else {
-        return binary.to_owned();
-    };
-    let folder = match crate::data_dir() {
-        Ok(dir) => dir.join(FOLDER),
-        Err(_) => return binary.to_owned(),
-    };
-    if app.starts_with(&folder) {
-        return binary.to_owned();
-    }
-    match clone(&app, &folder) {
-        Ok(copy) => copy.join(inside),
+/// What to start for a browser: the program, and a switch it needs.
+pub struct Runnable {
+    pub program: PathBuf,
+    pub switch: Option<&'static str>,
+}
+
+/// What to start for `binary`: the same program in kb's clone of its app,
+/// or `binary` itself where it isn't in an app kb knows how to clone,
+/// `KB_CLONE=0` says not to, or cloning fails (a disk that isn't APFS, say).
+pub fn runnable(binary: &Path) -> Runnable {
+    match cloned(binary) {
+        Ok(runnable) => runnable,
         Err(why) => {
-            log(&format!("running {} itself, not a clone: {why}", app.display()));
-            binary.to_owned()
+            log(&format!("running {} itself, not a clone: {why}", binary.display()));
+            Runnable { program: binary.to_owned(), switch: None }
         }
     }
+}
+
+fn cloned(binary: &Path) -> Result<Runnable, String> {
+    if std::env::var_os("KB_CLONE").is_some_and(|value| value == "0") {
+        return Err("KB_CLONE is 0".to_owned());
+    }
+    let (app, inside) = split(binary).ok_or("it isn't in an app")?;
+    let app = app.canonicalize().map_err(|e| format!("finding {}: {e}", app.display()))?;
+    let plist = read_plist(&app)?;
+    let id = bundle_id(&plist).ok_or("its Info.plist has no bundle id kb can read")?;
+    let switch = updater_switch(&id).ok_or_else(|| format!("kb can't keep {id} from its updater"))?;
+    let copy = clone(&app, &plist, &crate::data_dir()?.join(FOLDER))?;
+    Ok(Runnable { program: copy.join(inside), switch: Some(switch) })
+}
+
+/// The switch that keeps the browser with this bundle id from registering
+/// itself with its updater; `None` for one kb doesn't know. Edge ignores
+/// Chromium's switch for this and has one of its own.
+fn updater_switch(id: &str) -> Option<&'static str> {
+    let is =
+        |browser: &str| id.strip_prefix(browser).is_some_and(|channel| channel.is_empty() || channel.starts_with('.'));
+    if is("com.microsoft.edgemac") {
+        Some("--disable-edgeupdater")
+    } else if is("com.google.Chrome") || is("org.chromium.Chromium") {
+        Some("--disable-updater-scheduler")
+    } else {
+        None
+    }
+}
+
+fn read_plist(app: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(app.join("Contents/Info.plist")).map_err(|e| format!("reading its Info.plist: {e}"))
+}
+
+/// The bundle id in an Info.plist in XML, as browsers have.
+fn bundle_id(plist: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(plist).ok()?;
+    let after = text.split_once("<key>CFBundleIdentifier</key>")?.1.trim_start();
+    Some(after.strip_prefix("<string>")?.split_once("</string>")?.0.trim().to_owned())
 }
 
 /// Take the clone at `program` out of LaunchServices' list of apps, where
@@ -110,61 +149,47 @@ fn bundles_inside(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 }
 
 /// kb's clone of `app` in `folder`, made now if there isn't one for this
-/// version of the app; older clones of it are deleted while kb starts.
-fn clone(app: &Path, folder: &Path) -> Result<PathBuf, String> {
-    let app = app.canonicalize().map_err(|e| format!("finding {}: {e}", app.display()))?;
-    let name = app.file_name().ok_or("the app has no name")?.to_owned();
-    let plist_path = app.join("Contents/Info.plist");
-    let plist = std::fs::read(&plist_path).map_err(|e| format!("reading its Info.plist: {e}"))?;
-    let stem = Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned();
-    // Named for where the app is and for its version, so that a kb running
-    // another copy of the same browser (in ~/Applications, say) never takes
-    // this one for an old version of its own.
-    let place = format!("{stem}-{:016x}-", fnv(&[app.as_os_str().as_bytes()]));
-    let key = format!("{place}{:016x}", fnv(&[&plist]));
+/// version of the app; clones no longer used are deleted while kb starts.
+fn clone(app: &Path, plist: &[u8], folder: &Path) -> Result<PathBuf, String> {
+    let name = app.file_name().ok_or("the app has no name")?;
+    let stem = Path::new(name).file_stem().unwrap_or(name).to_string_lossy();
+    let key = format!("{stem}-{:016x}", fnv(&[app.as_os_str().as_bytes(), plist]));
     crate::files::private_dir(folder)?;
     let done = folder.join(&key);
-    let copy = done.join(&name);
-    if !copy.join("Contents/Info.plist").is_file() {
+    let copy = done.join(name);
+    let whole = || copy.join("Contents/Info.plist").is_file();
+    // Marked as just used before looking whether it's there, so that another
+    // kb deleting old clones leaves it alone until the browser has started.
+    if let Ok(dir) = std::fs::File::open(&done) {
+        let _ = dir.set_modified(SystemTime::now());
+    }
+    if !whole() {
         // Made under another name and renamed when whole, so a kb that
         // stops half way, or another starting at the same time, never
         // leaves a clone that looks finished and isn't.
         let making = folder.join(format!(".{key}.{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&making);
         std::fs::create_dir(&making).map_err(|e| format!("creating {}: {e}", making.display()))?;
-        let result = clonefile(&app, &making.join(&name))
-            .and_then(|()| {
-                // An app updated while it was cloned could be part old and
-                // part new, under the old version's name.
-                match std::fs::read(&plist_path) {
-                    Ok(now) if now == plist => Ok(()),
-                    _ => Err("the app changed while kb cloned it".to_owned()),
-                }
-            })
-            .and_then(|()| {
-                // What's left of a clone whose deleting was cut short.
-                if done.exists() && !copy.join("Contents/Info.plist").is_file() {
-                    let _ = std::fs::remove_dir_all(&done);
-                }
-                match std::fs::rename(&making, &done) {
-                    Ok(()) => Ok(()),
-                    // Another kb finished the same clone first.
-                    Err(_) if copy.join("Contents/Info.plist").is_file() => Ok(()),
-                    Err(e) => Err(format!("renaming the clone: {e}")),
-                }
-            });
-        if result.is_err() || making.exists() {
+        let result = clonefile(app, &making.join(name)).and_then(|()| {
+            // An app updated while it was cloned could be part old and part
+            // new, under the old version's name.
+            if read_plist(app)? != plist {
+                return Err("the app changed while kb cloned it".to_owned());
+            }
+            match std::fs::rename(&making, &done) {
+                Ok(()) => Ok(()),
+                // Another kb finished the same clone first.
+                Err(_) if whole() => Ok(()),
+                Err(e) => Err(format!("renaming the clone: {e}")),
+            }
+        });
+        if making.exists() {
             let _ = std::fs::remove_dir_all(&making);
         }
         result?;
     }
-    // Marked as just used, so that another kb sweeping in the moment before
-    // this one starts the browser from it leaves it alone.
-    if let Ok(dir) = std::fs::File::open(&done) {
-        let _ = dir.set_modified(SystemTime::now());
-    }
     let folder = folder.to_owned();
-    std::thread::spawn(move || sweep(&folder, &place, &key));
+    std::thread::spawn(move || sweep(&folder, &key));
     Ok(copy)
 }
 
@@ -177,10 +202,9 @@ fn clonefile(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Delete the clones of the same app (their names start with `place`) other
-/// than `keep`, and clones left half made, unless a process runs from them
-/// or a kb has just chosen them. Without the list of processes, nothing.
-fn sweep(folder: &Path, place: &str, keep: &str) {
+/// Delete every clone but `keep`, whole or half made, unless a process runs
+/// from it or a kb has just chosen it. Without the list of processes, none.
+fn sweep(folder: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
@@ -189,48 +213,53 @@ fn sweep(folder: &Path, place: &str, keep: &str) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !stale(&name, place, keep, alive) {
-            continue;
-        }
         // A real folder, not a link to something kb should never delete.
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if name == keep || !is_clone(&name) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let path = entry.path();
-        let recent = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|when| when.elapsed().map_or(true, |age| age < RECENT));
         let Ok(real) = path.canonicalize() else {
             continue;
         };
-        if recent || running.iter().any(|program| program.starts_with(&real)) {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|when| when.elapsed().is_ok_and(|age| age > RECENT));
+        if !old || running.iter().any(|program| program.starts_with(&real)) {
             continue;
         }
-        let _ = std::fs::remove_dir_all(&path);
+        // Renamed first, so that a kb never finds a clone half deleted.
+        let going = match name.starts_with('.') {
+            true => path,
+            false => {
+                let going = folder.join(format!(".{name}.{}", std::process::id()));
+                if std::fs::rename(&path, &going).is_err() {
+                    continue;
+                }
+                going
+            }
+        };
+        let _ = std::fs::remove_dir_all(&going);
     }
 }
 
-/// How long a clone a kb has chosen is kept whatever runs from it: long
-/// enough for that kb to start the browser.
+/// How long a clone is kept after a kb chose it, or began to make it,
+/// whatever runs from it: long enough for that kb to start the browser.
 const RECENT: Duration = Duration::from_secs(120);
 
-/// Whether the entry `name` in the clones' folder is one to delete: a clone
-/// of the app at `place` that isn't `keep`, or a half-made one whose kb has
-/// gone.
-fn stale(name: &str, place: &str, keep: &str, alive: impl Fn(i32) -> bool) -> bool {
-    if let Some(making) = name.strip_prefix('.') {
-        return making
-            .rsplit_once('.')
-            .and_then(|(_, pid)| pid.parse::<i32>().ok())
-            .is_some_and(|pid| pid > 0 && pid != std::process::id() as i32 && !alive(pid));
-    }
-    name != keep
-        && name.strip_prefix(place).is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+/// Whether `name` is one kb gives a clone ("Microsoft Edge-" and 16 hex
+/// digits), or one being made or deleted (that between a dot and a pid).
+fn is_clone(name: &str) -> bool {
+    let whole = match name.strip_prefix('.') {
+        Some(rest) => match rest.rsplit_once('.') {
+            Some((whole, pid)) if pid.parse::<u32>().is_ok() => whole,
+            _ => return false,
+        },
+        None => name,
+    };
+    whole
+        .rsplit_once('-')
+        .is_some_and(|(app, hash)| !app.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The programs of every process running, by their paths; `None` if the
@@ -290,21 +319,52 @@ mod tests {
     }
 
     #[test]
-    fn old_clones_and_abandoned_ones_are_stale() {
-        let dead = |_| false;
-        let place = "Microsoft Edge-1111111111111111-";
-        let keep = "Microsoft Edge-1111111111111111-0123456789abcdef";
-        assert!(!stale(keep, place, keep, dead));
-        assert!(stale("Microsoft Edge-1111111111111111-fedcba9876543210", place, keep, dead));
-        // The same browser elsewhere, another browser, or not a clone.
-        assert!(!stale("Microsoft Edge-2222222222222222-fedcba9876543210", place, keep, dead));
-        assert!(!stale("Google Chrome-1111111111111111-fedcba9876543210", place, keep, dead));
-        assert!(!stale("Microsoft Edge-1111111111111111-notahash", place, keep, dead));
-        // Half made: deleted once its kb has gone.
-        assert!(stale(".Microsoft Edge-1111111111111111-fedcba9876543210.99999", place, keep, dead));
-        assert!(!stale(".Microsoft Edge-1111111111111111-fedcba9876543210.99999", place, keep, |_| true));
-        assert!(!stale(".Microsoft Edge-1111111111111111-fedcba9876543210.0", place, keep, dead));
-        assert!(!stale(".DS_Store", place, keep, dead));
+    fn only_clones_are_deleted() {
+        assert!(is_clone("Microsoft Edge-fedcba9876543210"));
+        assert!(is_clone("Google Chrome-0123456789abcdef"));
+        assert!(is_clone(".Microsoft Edge-fedcba9876543210.99999"));
+        for other in [".DS_Store", "Microsoft Edge", "Microsoft Edge-notahash", "-fedcba9876543210", ".x.1", "", "."] {
+            assert!(!is_clone(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_sweep_leaves_what_is_kept_recent_or_not_a_clone() {
+        let folder = crate::files::private_temp_dir("kb-sweep-").unwrap();
+        let (keep, old, new) = ("A-0000000000000000", "A-1111111111111111", "B-2222222222222222");
+        let abandoned = ".B-3333333333333333.1";
+        for name in [keep, old, new, abandoned, "notes"] {
+            let dir = folder.join(name);
+            std::fs::create_dir_all(dir.join("x.app/Contents")).unwrap();
+            if name != new {
+                let hours = Duration::from_secs(3 * 3600);
+                std::fs::File::open(&dir).unwrap().set_modified(SystemTime::now() - hours).unwrap();
+            }
+        }
+        sweep(&folder, keep);
+        let mut left: Vec<_> =
+            std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [keep, new, "notes"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_browser_is_cloned_only_with_a_switch_for_its_updater() {
+        assert_eq!(updater_switch("com.microsoft.edgemac"), Some("--disable-edgeupdater"));
+        assert_eq!(updater_switch("com.microsoft.edgemac.Beta"), Some("--disable-edgeupdater"));
+        assert_eq!(updater_switch("com.google.Chrome"), Some("--disable-updater-scheduler"));
+        assert_eq!(updater_switch("com.google.Chrome.canary"), Some("--disable-updater-scheduler"));
+        assert_eq!(updater_switch("com.brave.Browser"), None);
+        assert_eq!(updater_switch("com.google.ChromeOther"), None);
+    }
+
+    #[test]
+    fn reads_the_bundle_id() {
+        let plist = b"<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>com.google.Chrome</string>\n</dict>";
+        assert_eq!(bundle_id(plist).as_deref(), Some("com.google.Chrome"));
+        assert_eq!(bundle_id(b"bplist00\xff"), None);
+        assert_eq!(bundle_id(b"<dict></dict>"), None);
     }
 
     #[test]
