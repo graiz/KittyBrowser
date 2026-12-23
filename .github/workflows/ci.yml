@@ -18,6 +18,9 @@ jobs:
   # One job per OS, each a minute or two; most of a run's time is waiting
   # for a runner, so the small checks ride along on Linux instead of taking
   # runners of their own. The release build is left to the release workflow.
+  # GitHub is at times short of Macs, so main doesn't require the macOS job:
+  # the Linux job, which it does, lints the macOS code too. Only the macOS
+  # job runs it, so wait for that before merging a change to macOS code.
   check:
     strategy:
       fail-fast: false
@@ -29,6 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: ${{ runner.os == 'Linux' && 'aarch64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -44,6 +48,9 @@ jobs:
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Lint the macOS code
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
       - run: cargo test
       # kb itself with a real browser: the runners have Chrome.
       - name: Smoke test
