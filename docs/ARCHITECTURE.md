@@ -293,6 +293,34 @@ when Chrome answers each change. And macOS keeps windows at least 500
 wide, so a narrower viewport comes in frames 500 wide, holding the page in
 their top left; kb cuts those to the viewport (`Window::crop`).
 
+**A clone of the app** (`engine/clone.rs`). macOS takes a program for a
+running app by the file it was started from, so kb's browser, started from
+/Applications, counted as the user's running: a click on it in the Dock was
+sent to the headless copy, which has no windows. Links, hard links and other
+spellings of the path are the same file and don't help. So kb runs Edge,
+Chrome and Chromium from an APFS clone of the app in `~/.kittybrowser/browsers`. The clone
+has to be the app's own bytes: a bundle of links to it fails its signature
+check, and one with a bundle id of its own loses its helpers, which find the
+browser by that id.
+
+A browser also registers where it is with its updater, and the last started
+wins, so a clone would be updated in place of the user's own browser. Each
+clone is started with the switch that stops that, `--disable-edgeupdater`
+for Edge and `--disable-updater-scheduler` for Chrome and Chromium (Chrome
+registers 19 seconds after it starts, so a short test doesn't show it).
+Chrome's own page for updates, chrome://settings/help, registers it all the
+same if opened in kb. A browser kb has no such switch for, like Brave, isn't
+cloned.
+
+A clone is named for the app and a hash of its path and Info.plist, so an
+update gets a new one; it is made under another name and renamed when whole.
+It shares the app's blocks until the app is updated, and from then takes
+space of its own until a kb starts and deletes it, as each does with clones
+that no process runs from and no kb has chosen in the last two minutes.
+Starting a clone lists it with LaunchServices as a second copy of the
+browser, so kb takes it out again (`lsregister -u`). DevTools still opens
+the app itself.
+
 **Pacing** (`App::frame_gap`). Chrome sends a frame, then waits for it to be
 acknowledged; kb decides when. While the page is in use (a key, the mouse,
 or a command in the last half second) every frame is acknowledged at once.

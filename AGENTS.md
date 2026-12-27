@@ -54,6 +54,7 @@ src/secrets.rs         which files look like keys or passwords, kept from pages
 src/splash.rs          the logo shown until the first page (assets/logo.svg)
 src/engine/cdp.rs      DevTools protocol over Chrome's debugging pipe
 src/engine/chrome.rs   starts Chrome; commands to the page, events from it
+src/engine/clone.rs    on macOS, the clone of the browser's app that kb runs
 src/engine/windows.rs  starts Chrome on Windows: its two pipes, in a job object
 src/term/              raw mode, input decoding, pane size, kitty graphics, sixel
 src/term/windows.rs    the console on Windows: its modes, and keys and mouse from it
