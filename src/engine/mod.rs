@@ -6,3 +6,5 @@
 
 pub mod cdp;
 pub mod chrome;
+#[cfg(target_os = "macos")]
+pub mod clone;

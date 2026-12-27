@@ -43,6 +43,11 @@ kb's data folder, and prints what to fix.
   from a session that is logged in. `KB_CHROME_ARGS=--use-mock-keychain`
   also works, but then cookies are stored with a fixed key, readable by
   anyone who can read the profile.
+- **The browser kb uses won't open from the Dock while kb runs, on macOS:**
+  kb runs Edge, Chrome and Chromium from a clone of the app so that they can. That
+  needs `~/.kittybrowser` on the same APFS disk as the app, and `KB_CLONE`
+  not `0`; with `KB_LOG` set, kb says why it couldn't. Brave isn't cloned:
+  install Chrome too, or name another browser with `KB_CHROME`.
 - **"longer than a Unix socket's path can be":** kb's socket lives in
   `~/.kittybrowser`, and Unix sockets allow about 100 characters of path.
   Run kb with a shorter `HOME`.
