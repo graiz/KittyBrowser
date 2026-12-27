@@ -15,7 +15,9 @@ cargo clippy --all-targets -- -D warnings
 
 All four must pass before a change is done. CI runs the last three on
 macOS, Linux and Windows (fmt on Linux only), and the release workflow does
-the release builds. To check the Linux build from a Mac: `rustup target add
+the release builds. The Linux job also lints the macOS code, because main
+doesn't require the macOS job (GitHub can be short of Macs); wait for that
+job before merging a change to macOS code. To check the Linux build from a Mac: `rustup target add
 x86_64-unknown-linux-gnu`, then `cargo clippy --target
 x86_64-unknown-linux-gnu -- -D warnings`. The Windows build likewise:
 `rustup target add x86_64-pc-windows-msvc`, then `cargo clippy
