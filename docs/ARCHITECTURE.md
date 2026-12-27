@@ -536,6 +536,12 @@ within 20 ms) but resolution. These make it follow the finger:
   meanwhile. Leaving waits for the writer at most a second, so a terminal
   that has stopped reading can't keep kb from quitting.
 
+- **No rubber band.** On macOS Chrome stretches a page pulled past its end
+  and lets it spring back. It takes each wheel event from kb as a whole
+  gesture, so at the top of a page a scroll running out over three seconds
+  turned the page round 15 times or more, up to 9 device pixels each. kb
+  starts Chrome with the user default that turns this off
+  (`NO_RUBBER_BAND`).
 - **Keys.** Chrome is started with `--disable-smooth-scrolling`, so an
   arrow key or Page Down scrolls in one step instead of an animation of
   many frames; held, those animations queued behind each other, and over a

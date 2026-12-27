@@ -16,6 +16,10 @@ Notable changes to kb. The format follows
   register with the browser's updater, and the user's own browser is still
   the one kept up to date. Brave, whose updater kb doesn't know, runs as
   before, and `KB_CLONE=0` runs any browser so.
+- On macOS, a page no longer shakes when a scroll reaches its top or bottom.
+  Each small step kb scrolled by set off the rubber band again, pulling the
+  page and letting it spring back until the scroll ran out. The page now
+  stops at its end.
 - Chrome gets 60 seconds to start, not 20, before kb gives up on it: a cold
   start on a slow machine could take longer, and kb stopped a Chrome that
   would have come up.
