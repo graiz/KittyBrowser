@@ -64,6 +64,9 @@ pub enum PageEvent {
     Shown(String),
     /// A page asked for a passkey, which kb turned down.
     Passkey,
+    /// A right-click the page left to the browser, and what is under it, as
+    /// `MENU_HOOK` reports it.
+    ContextMenu(Value),
 }
 
 /// Run in every page before its own scripts: report what the page copies
@@ -130,6 +133,34 @@ const PASSKEY_HOOK: &str = r#"(() => {
   }
 })()"#;
 
+/// Run in every page, in an isolated world (as an extension's scripts are:
+/// the page's own can't see it, nor it them): report a right-click the page
+/// didn't handle, through the `__kbMenu` binding, so kb can show its menu.
+/// Headless Chrome has none, and DevTools has no event for it. The page's
+/// handlers have all run by the timeout; one that prevented the menu shows
+/// its own. With Alt held the page isn't told, so kb's menu always shows.
+const MENU_HOOK: &str = r#"addEventListener('contextmenu', e => {
+  if (!e.isTrusted) return;
+  if (e.altKey) e.stopImmediatePropagation();
+  const path = e.composedPath().filter(n => n.nodeType === 1);
+  const link = path.find(n => n.matches('a[href], area[href]') && typeof n.href === 'string');
+  const image = path[0] && path[0].localName === 'img' ? path[0] : null;
+  setTimeout(() => {
+    if (e.defaultPrevented) return;
+    __kbMenu(JSON.stringify({
+      link: link ? link.href : '',
+      linkText: link ? (link.innerText || '').replace(/\s+/g, ' ').trim() : '',
+      image: image ? image.currentSrc || image.src : '',
+      alt: image ? image.alt : '',
+      selection: String(getSelection()),
+      framed: window !== top,
+    }));
+  });
+}, true)"#;
+
+/// The isolated world `MENU_HOOK` runs in.
+const WORLD: &str = "kb";
+
 /// Modifier bits as the DevTools protocol defines them.
 pub const ALT: u32 = 1;
 pub const CTRL: u32 = 2;
@@ -163,6 +194,8 @@ pub struct Chrome {
     /// The ids of the replies saying which window holds a page just
     /// attached to, and where the shown one can go back to.
     window_request: Option<(u64, String)>,
+    /// Where the next blank window goes, one kb asked for (`open_window`).
+    wanted: Option<String>,
     history_request: Option<u64>,
     /// Whether frames wait for `ack` rather than being acknowledged as they
     /// arrive, and the acknowledgements waiting, oldest first. Chrome sends
@@ -739,6 +772,7 @@ impl Chrome {
             opening: HashSet::new(),
             settings,
             window_request: None,
+            wanted: None,
             history_request: None,
             hold_acks: false,
             unacked: Default::default(),
@@ -794,11 +828,17 @@ impl Chrome {
         settings.push(("Emulation.setFocusEmulationEnabled", json!({"enabled": true})));
         settings.push(("Runtime.addBinding", json!({"name": "__kbCopy"})));
         settings.push(("Runtime.addBinding", json!({"name": "__kbPasskey"})));
+        settings.push(("Runtime.addBinding", json!({"name": "__kbMenu", "executionContextName": WORLD})));
         // Chrome is headless, so a file chooser has nowhere to show: kb
         // answers it for `upload`, or says that one opened.
         settings.push(("Page.setInterceptFileChooserDialog", json!({"enabled": true})));
         settings.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": COPY_HOOK})));
         settings.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": PASSKEY_HOOK})));
+        // At once too, for a window a page opened, already at its page.
+        settings.push((
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": MENU_HOOK, "worldName": WORLD, "runImmediately": true}),
+        ));
         for (method, params) in &settings {
             call(tx, rx, method, params.clone(), s)?;
         }
@@ -925,6 +965,9 @@ impl Chrome {
                 Some(PageEvent::Copy(params["payload"].as_str()?.to_owned()))
             }
             "Runtime.bindingCalled" if params["name"] == "__kbPasskey" => Some(PageEvent::Passkey),
+            "Runtime.bindingCalled" if params["name"] == "__kbMenu" => {
+                serde_json::from_str(params["payload"].as_str()?).ok().map(PageEvent::ContextMenu)
+            }
             "Page.screencastFrame" => {
                 // Chrome stops sending frames until each one is acknowledged.
                 let metadata = &params["metadata"];
@@ -1031,6 +1074,11 @@ impl Chrome {
         self.tabs.insert(self.shown + 1, tab);
         let event = self.show(self.shown + 1);
         self.cache_for(&url);
+        if url.is_empty() || url == "about:blank" {
+            if let Some(wanted) = self.wanted.take() {
+                self.navigate(&wanted);
+            }
+        }
         event
     }
 
@@ -1119,6 +1167,14 @@ impl Chrome {
         let target = self.tabs[self.shown].target.clone();
         self.send_browser("Target.closeTarget", json!({"targetId": target}));
         self.tabs[self.shown.saturating_sub(1)].url.clone()
+    }
+
+    /// Open `url` in a window of its own, shown once Chrome has made it. The
+    /// window starts blank and goes there when it has kb's settings, so that
+    /// even its first request is sent with them.
+    pub fn open_window(&mut self, url: &str) {
+        self.wanted = Some(url.to_owned());
+        self.send_browser("Target.createTarget", json!({"url": "about:blank"}));
     }
 
     pub fn navigate(&mut self, url: &str) {

@@ -51,6 +51,32 @@ pub fn file_url(path: &Path) -> Result<String, String> {
     Ok(format!("file://{}{}", if encoded.starts_with('/') { "" } else { "/" }, encoded))
 }
 
+/// Whether the user's usual browser can be opened from here: not over ssh,
+/// where it would open on the other computer.
+pub fn has_browser() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_none()
+}
+
+/// Open a web address in the user's usual browser. The address is passed as
+/// an argument, never through a shell.
+pub fn open_in_browser(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("/usr/bin/open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    let mut child = command.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    // Waited for elsewhere, so that it leaves no zombie and kb doesn't stop.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

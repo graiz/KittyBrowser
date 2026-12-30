@@ -595,6 +595,17 @@ menu draws the zoom as it is at each draw, so Ctrl+0's fit to a wide page,
 which comes later, shows too. Network performance reads the page's
 own Performance API (navigation and resource timings), not the DevTools
 network events, which carry no timings in kb's record.
+
+A right-click opens the same kind of menu at the mouse, for what is under
+it. Headless Chrome has no menu to show, and DevTools reports nothing of a
+right-click, nor whether the page handled it. So a small script
+(`MENU_HOOK`) listens for `contextmenu` in every page and reports, once the
+page's own handlers have run, a click they left alone, with the link, image
+and selection there. It runs in an isolated world, as extensions' scripts
+do, where the page can't see it or its binding. kb opens the menu only for a
+report that follows a right press of its own. Frames from other sites are
+separate targets kb doesn't attach to, so clicks there go unreported.
+
 Zoom (Ctrl+= and Ctrl+-) divides the CSS viewport by the zoom, so Chrome
 lays the page out narrower or wider, as a desktop browser does. Chrome's
 screencast renders at the launch scale whatever scale is asked for (both a

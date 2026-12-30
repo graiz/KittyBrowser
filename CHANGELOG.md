@@ -6,6 +6,12 @@ Notable changes to kb. The format follows
 
 ## Unreleased
 
+- Right-click a page, a link or an image for a menu: go back or reload, open
+  a link or image in a new window or a link in your default browser, copy an
+  address, a link's text or either as Markdown, copy a selector, view source,
+  or inspect the element. Sites with a menu of their own keep it;
+  Alt+right-click shows kb's there too. A right-click in a frame from another
+  site doesn't open it yet.
 - On macOS, Edge or Chrome opens from the Dock while kb is running. kb ran
   the browser's own app, and macOS took that headless copy for the app the
   user opens, so a click in the Dock went to a browser with no windows. kb
