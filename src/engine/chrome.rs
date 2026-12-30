@@ -31,6 +31,19 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::{pipe, Process as Child};
 
+/// Turns off macOS's rubber band, the stretch and spring back of a page
+/// pulled past its end. Chrome takes each step of kb's glide as a whole
+/// gesture of its own, so at the top of a page every step pulled it down
+/// and let it spring back, and it shook until the scroll ran out. Chrome
+/// has no flag for this; it reads the user default, which macOS lets a
+/// command line set as a name and then a value. Chrome also takes that
+/// value for a page to open, and headless Chrome won't start with two, so
+/// the value is the `about:blank` that follows: not a yes, so a no.
+#[cfg(target_os = "macos")]
+const NO_RUBBER_BAND: &[&str] = &["-NSScrollViewRubberbanding"];
+#[cfg(not(target_os = "macos"))]
+const NO_RUBBER_BAND: &[&str] = &[];
+
 /// How long Chrome gets to start and answer kb before kb gives up on it.
 /// Generous: a cold start on a slow machine (a CI runner, a first run with
 /// Windows Defender scanning the new profile) took more than 20 s, and the
@@ -634,6 +647,9 @@ impl Chrome {
             })
             // Extra flags to try, separated by spaces.
             .args(std::env::var("KB_CHROME_ARGS").unwrap_or_default().split_whitespace())
+            // On macOS this setting takes the page after it as its value, so
+            // nothing may come between them: see `NO_RUBBER_BAND`.
+            .args(NO_RUBBER_BAND)
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
