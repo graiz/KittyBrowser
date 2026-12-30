@@ -2567,13 +2567,13 @@ impl App {
             return self.copy(&text);
         }
         match item {
-            menu::Item::OpenLink | menu::Item::OpenImage => {
+            menu::Item::OpenLink | menu::Item::OpenImage | menu::Item::SearchSelection => {
                 if let Some(url) = clicked.opens(item) {
-                    self.chrome.open_window(url);
+                    self.chrome.open_window(&url);
                 }
             }
             menu::Item::BrowsePage | menu::Item::BrowseLink => {
-                let opened = clicked.opens(item).map(crate::platform::open_in_browser);
+                let opened = clicked.opens(item).map(|url| crate::platform::open_in_browser(&url));
                 if let Some(Err(error)) = opened {
                     self.note(&format!("Couldn't open the browser: {error}"));
                 }

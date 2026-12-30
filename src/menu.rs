@@ -52,6 +52,8 @@ pub enum Item {
     Reload,
     /// Copy the text selected.
     CopySelection,
+    /// Search the web for the text selected, in a window of its own.
+    SearchSelection,
     CopyPage,
     /// The page, in the user's usual browser.
     BrowsePage,
@@ -86,7 +88,8 @@ impl Item {
             Item::CopySelection => Some(Action::Copy),
             // The zoom row shows its buttons where the keys would go.
             Item::Zoom | Item::Ascii | Item::Kitty | Item::ViewSource | Item::Network => None,
-            Item::CopyPage
+            Item::SearchSelection
+            | Item::CopyPage
             | Item::BrowsePage
             | Item::OpenLink
             | Item::BrowseLink
@@ -137,6 +140,12 @@ impl Target {
         }
     }
 
+    /// The text selected as words to search for, on one line.
+    fn words(&self) -> String {
+        let words: Vec<&str> = self.selection.split_whitespace().collect();
+        words.join(" ").chars().take(SEARCH_LENGTH).collect()
+    }
+
     /// The text `item` copies, if it is one that copies.
     pub fn copies(&self, item: Item) -> Option<String> {
         match item {
@@ -155,15 +164,20 @@ impl Target {
     }
 
     /// The address `item` opens, if it is one that opens something.
-    pub fn opens(&self, item: Item) -> Option<&str> {
+    pub fn opens(&self, item: Item) -> Option<String> {
         match item {
-            Item::BrowsePage => Some(&self.page),
-            Item::OpenLink | Item::BrowseLink => Some(&self.link),
-            Item::OpenImage => Some(&self.image),
+            Item::BrowsePage => Some(self.page.clone()),
+            Item::OpenLink | Item::BrowseLink => Some(self.link.clone()),
+            Item::OpenImage => Some(self.image.clone()),
+            Item::SearchSelection => Some(ui::search_url(&self.words())),
             _ => None,
         }
     }
 }
+
+/// The most characters of a selection to search for: a search engine takes
+/// no more than a few dozen words, and refuses a very long address.
+const SEARCH_LENGTH: usize = 500;
 
 /// `[text](url)`, with what would end either part early escaped.
 fn markdown(text: &str, url: &str) -> String {
@@ -273,7 +287,10 @@ impl Menu {
         let (link, image) = (!target.link.is_empty(), !target.image.is_empty());
         let page = !link && !image && target.selection.is_empty();
         let groups = [
-            vec![item(!target.selection.is_empty(), Item::CopySelection, "Copy")],
+            vec![
+                item(!target.selection.is_empty(), Item::CopySelection, "Copy"),
+                item(!target.words().is_empty(), Item::SearchSelection, "Search the web"),
+            ],
             vec![
                 item(page, Item::Back, "Back"),
                 item(page, Item::Forward, "Forward"),
@@ -710,7 +727,7 @@ mod tests {
         // A link's image has both.
         assert_eq!(items(&on("https://b.test/", "https://b.test/i.png")), [&link[..], &image, &element].concat());
         let selected = Target { selection: "some text".to_owned(), ..on("", "") };
-        assert_eq!(items(&selected), [&[Item::CopySelection][..], &element].concat());
+        assert_eq!(items(&selected), [&[Item::CopySelection, Item::SearchSelection][..], &element].concat());
         // Inspect mode can't reach into a frame.
         let framed = Target { framed: true, ..on("", "https://b.test/i.png") };
         assert_eq!(items(&framed), image);
@@ -745,6 +762,22 @@ mod tests {
         let bare = Target { link_text: String::new(), ..on("https://b.test/", "") };
         assert_eq!(bare.copies(Item::LinkMarkdown).unwrap(), "[https://b.test/](https://b.test/)");
         assert_eq!(target.copies(Item::InspectHere), None);
+    }
+
+    #[test]
+    fn selected_text_is_searched_for_on_one_line() {
+        let search = |text: &str| {
+            let target = Target { selection: text.to_owned(), ..Target::default() };
+            target.opens(Item::SearchSelection).unwrap()
+        };
+        assert_eq!(search(" error[E0499]:\n  a & b "), "https://www.google.com/search?q=error%5BE0499%5D%3A+a+%26+b");
+        // Text that looks like an address is still searched for.
+        assert_eq!(search("example.com"), "https://www.google.com/search?q=example.com");
+        assert_eq!(search(&"x".repeat(9000)).len(), "https://www.google.com/search?q=".len() + SEARCH_LENGTH);
+        // Blank text can be copied, but there is nothing to search for.
+        let blank = Target { selection: "\n ".to_owned(), ..Target::default() };
+        let items = Menu::context(&blank, true, (5, 5)).items();
+        assert!(items.contains(&Item::CopySelection) && !items.contains(&Item::SearchSelection));
     }
 
     #[test]

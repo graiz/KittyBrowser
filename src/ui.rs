@@ -661,19 +661,24 @@ pub fn normalize_url(input: &str) -> Option<String> {
     let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
     let local = name == "localhost" || name.parse::<std::net::Ipv4Addr>().is_ok();
     if input.contains(char::is_whitespace) || !(local || name.contains('.')) {
-        let mut query = String::new();
-        for byte in input.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => query.push(byte as char),
-                b' ' => query.push('+'),
-                _ => {
-                    let _ = write!(query, "%{byte:02X}");
-                }
-            }
-        }
-        return Some(format!("https://www.google.com/search?q={query}"));
+        return Some(search_url(input));
     }
     Some(format!("{}://{input}", if local { "http" } else { "https" }))
+}
+
+/// The address of a web search for `words`.
+pub fn search_url(words: &str) -> String {
+    let mut query = String::new();
+    for byte in words.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => query.push(byte as char),
+            b' ' => query.push('+'),
+            _ => {
+                let _ = write!(query, "%{byte:02X}");
+            }
+        }
+    }
+    format!("https://www.google.com/search?q={query}")
 }
 
 #[cfg(test)]
