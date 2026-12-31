@@ -48,7 +48,8 @@ src/ui.rs              the top bar: buttons, address field, completion, find
 src/history.rs         visited pages, for address completion
 src/scroll.rs          wheel ticks into scrolls: the glide, and one axis at a time
 src/link.rs            how fast frames reach the terminal, asked with CSI 5 n
-src/menu.rs            the ⋮ menu: select element, view source, network performance
+src/menu.rs            the ⋮ menu, and the menu of a right-click on the page
+src/spelling.rs        suggestions for a misspelled word, from macOS's spell checker
 src/modal.rs           boxes drawn over the page: a grid of cells, frames, buttons
 src/dialog.rs          a page's alert, confirm, prompt or leave-site dialog, asked in the pane
 src/picker.rs          the file chooser a page opens, asked in the pane

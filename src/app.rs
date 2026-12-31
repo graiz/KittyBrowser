@@ -329,6 +329,11 @@ enum Msg {
     /// The terminal answered a status request (see `link`), when the input
     /// thread read it: the main loop may be busy a while before it looks.
     Answered(Instant),
+    /// What the spell checker suggests for a word right-clicked.
+    Spelled {
+        word: String,
+        suggestions: Vec<String>,
+    },
 }
 
 /// Where the wheel was turned, in page pixels, and the keys held.
@@ -595,6 +600,8 @@ struct App {
     /// and whether the element being described was clicked for a pick.
     inspect_for_pick: bool,
     describe_for_pick: bool,
+    /// Whether it is described only to copy its selector, from the menu.
+    describe_to_copy: bool,
     /// When an agent last sent a command: the field is orange for DRIVEN
     /// after it, and its cursor fades out after that. And the cursor, once
     /// an agent has come.
@@ -603,6 +610,17 @@ struct App {
     /// The ⋮ menu while it is open, and where it was drawn.
     menu: Option<Menu>,
     menu_rect: Option<ui::Rect>,
+    /// The last right press on the page, until the page leaves it to kb: its
+    /// cell, and where in the viewport. And what it was on, while its menu
+    /// is open.
+    right_press: Option<((u16, u16), (f64, f64))>,
+    clicked: Option<menu::Target>,
+    /// A right-click on a word, while the spell checker looks at it: the
+    /// menu opens with what it says, sent through `messages`. And the word
+    /// chosen in its place, while the page selects the old one.
+    spelling: Option<((u16, u16), menu::Target)>,
+    messages: mpsc::Sender<Msg>,
+    replace_request: Option<(u64, String)>,
     /// The page's HTML, asked for to view it in the user's editor; the
     /// editor while it has the pane, and the command it was; and the
     /// folders the source went in, removed as kb quits.
@@ -689,6 +707,7 @@ fn browse(
     term::write_in_background(move || {
         let _ = written.send(Msg::Written);
     });
+    let messages = tx.clone();
     let input = tx.clone();
     std::thread::spawn(move || {
         let mut parser = Parser::default();
@@ -748,6 +767,7 @@ fn browse(
     .map(AsciiPage::new);
     let ascii_at_start = ascii.is_some();
     let mut app = App {
+        messages,
         chrome,
         scale: options.scale,
         window,
@@ -826,10 +846,15 @@ fn browse(
         picks: Vec::new(),
         inspect_for_pick: false,
         describe_for_pick: false,
+        describe_to_copy: false,
         agent_last: None,
         cursor: None,
         menu: None,
         menu_rect: None,
+        right_press: None,
+        clicked: None,
+        spelling: None,
+        replace_request: None,
         source_request: None,
         editor: None,
         source_folders: Vec::new(),
@@ -1009,6 +1034,10 @@ fn browse(
                 Msg::Answered(at) => {
                     app.handled += 1;
                     app.link.answered(at);
+                }
+                Msg::Spelled { word, suggestions } => {
+                    app.spelled(&word, suggestions);
+                    redraw = true;
                 }
                 Msg::Term(Event::Status) => {}
                 Msg::Term(Event::CellSize { width, height }) => {
@@ -1197,6 +1226,10 @@ fn browse(
                         }
                         Some(PageEvent::Passkey) => {
                             app.passkey_refused();
+                            redraw = true;
+                        }
+                        Some(PageEvent::ContextMenu(said)) => {
+                            app.open_context_menu(&said);
                             redraw = true;
                         }
                         None => {}
@@ -1862,6 +1895,13 @@ impl App {
     fn went_to(&mut self, url: String) {
         log(format_args!("url {url}"));
         self.clear_tip();
+        // What was right-clicked went with the page it was on.
+        self.right_press = None;
+        self.spelling = None;
+        self.replace_request = None;
+        if self.clicked.is_some() {
+            self.close_menu();
+        }
         self.committed |= url != "about:blank";
         self.history.record(&url);
         self.url = if url == "about:blank" { String::new() } else { url };
@@ -2475,7 +2515,8 @@ impl App {
         badge.trim_end().to_owned()
     }
 
-    /// Draw the ⋮ menu, if it is open, below the bar.
+    /// Draw the menu, if one is open: ⋮'s below the bar, a right-click's
+    /// where the click was.
     fn render_menu(&mut self, out: &mut Vec<u8>) {
         if let Some(old) = self.menu_rect.take() {
             // Blank cells show the page image under them again.
@@ -2487,7 +2528,7 @@ impl App {
         let keys = |item: menu::Item| {
             item.action().and_then(|action| bindings.keys_for(action).into_iter().next()).unwrap_or_default()
         };
-        self.menu_rect = Some(menu.render(out, self.window.cols, self.zoom, keys));
+        self.menu_rect = Some(menu.render(out, (self.window.cols, self.window.rows), self.zoom, keys));
     }
 
     fn open_menu(&mut self) {
@@ -2507,8 +2548,44 @@ impl App {
         }
     }
 
+    /// Open the menu for a right-click the page left to kb. `said` is what
+    /// is under it.
+    fn open_context_menu(&mut self, said: &serde_json::Value) {
+        let Some((cell, at)) = self.right_press.take() else { return };
+        let target = menu::Target::new(said, &self.url, at);
+        if target.word.is_empty() || !crate::spelling::AVAILABLE {
+            return self.show_context_menu(cell, target);
+        }
+        let (word, messages) = (target.word.clone(), self.messages.clone());
+        self.spelling = Some((cell, target));
+        std::thread::spawn(move || {
+            let suggestions = crate::spelling::suggestions(&word);
+            let _ = messages.send(Msg::Spelled { word, suggestions });
+        });
+    }
+
+    /// Open the menu that waited for the spell checker, unless what it says
+    /// is about a word clicked before.
+    fn spelled(&mut self, word: &str, suggestions: Vec<String>) {
+        if let Some((cell, mut target)) = self.spelling.take_if(|(_, target)| target.word == word) {
+            target.suggestions = suggestions;
+            self.show_context_menu(cell, target);
+        }
+    }
+
+    fn show_context_menu(&mut self, cell: (u16, u16), target: menu::Target) {
+        // Something else may have opened since the click.
+        if self.menu.is_some() || self.help || self.dialog.is_some() || self.picker.is_some() {
+            return;
+        }
+        self.menu = Some(Menu::context(&target, crate::platform::has_browser(), cell));
+        self.clicked = Some(target);
+        self.set_pointer("default");
+    }
+
     fn close_menu(&mut self) {
         self.menu = None;
+        self.clicked = None;
         if let Some(splash) = &mut self.splash {
             splash.again();
         }
@@ -2526,8 +2603,36 @@ impl App {
 
     /// Do what the menu's item is for.
     fn choose(&mut self, item: menu::Item) {
+        let clicked = self.clicked.take().unwrap_or_default();
         self.close_menu();
+        if let Some(text) = clicked.copies(item) {
+            return self.copy(&text);
+        }
         match item {
+            menu::Item::Suggestion(n) => {
+                if let Some(word) = clicked.suggestions.into_iter().nth(n) {
+                    self.replace_request = Some((self.chrome.select_word(clicked.context), word));
+                }
+            }
+            menu::Item::OpenLink | menu::Item::OpenImage | menu::Item::SearchSelection => {
+                if let Some(url) = clicked.opens(item) {
+                    self.chrome.open_window(&url);
+                }
+            }
+            menu::Item::BrowsePage | menu::Item::BrowseLink => {
+                let opened = clicked.opens(item).map(|url| crate::platform::open_in_browser(&url));
+                if let Some(Err(error)) = opened {
+                    self.note(&format!("Couldn't open the browser: {error}"));
+                }
+            }
+            // As a click in inspect mode does, at the point clicked.
+            menu::Item::CopySelector | menu::Item::InspectHere => {
+                let (x, y) = clicked.at;
+                self.chrome.evaluate(&format!("{HOVER}({x}, {y})"));
+                self.describe_for_pick = false;
+                self.describe_to_copy = item == menu::Item::CopySelector;
+                self.describe_request = Some(self.chrome.evaluate_value(DESCRIBE));
+            }
             menu::Item::ViewSource => {
                 self.source_request = Some(self.chrome.evaluate_value(SOURCE));
             }
@@ -2816,6 +2921,15 @@ impl App {
             }
             return true;
         }
+        if let Some((_, word)) = self.replace_request.take_if(|(asked, _)| *asked == id) {
+            // Typed over the old word, so the page sees it as typing, and
+            // can undo it.
+            match message["result"]["result"]["value"] == true {
+                true => self.chrome.insert_text(&word),
+                false => self.note("The text has changed"),
+            }
+            return true;
+        }
         if self.source_request == Some(id) {
             self.source_request = None;
             match message["result"]["result"]["value"].as_str() {
@@ -2837,6 +2951,14 @@ impl App {
         if self.describe_request == Some(id) {
             self.describe_request = None;
             let value = &message["result"]["result"]["value"];
+            if std::mem::take(&mut self.describe_to_copy) {
+                self.chrome.evaluate(UNHOVER);
+                match value["selector"].as_str() {
+                    Some(selector) => self.copy(selector),
+                    None => self.note("Couldn't find a selector"),
+                }
+                return true;
+            }
             let mut lines: Vec<String> =
                 value["lines"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect();
             if lines.is_empty() {
@@ -2955,8 +3077,9 @@ impl App {
             return self.modal_mouse(mouse);
         }
         // The menu takes the mouse while it is open: an item chooses, and a
-        // click anywhere else closes it.
-        if let (true, Some(rect)) = (self.menu.is_some(), self.menu_rect) {
+        // click anywhere else closes it. The release of the right-click that
+        // opened it is the page's.
+        if let (true, false, Some(rect)) = (self.menu.is_some(), held, self.menu_rect) {
             let (cell_w, cell_h) = self.cell();
             let (col, row) = if self.pixel_mouse && !mouse.cell_coordinates {
                 (mouse.x as usize / cell_w.max(1) as usize + 1, mouse.y as usize / cell_h.max(1) as usize + 1)
@@ -3118,6 +3241,9 @@ impl App {
                 };
                 self.last_press = Some((now, x, y, clicks));
                 self.buttons |= bit;
+                let cell = ((px / cell_w) as u16 + 1, (py / cell_h) as u16 + 1);
+                self.right_press = (name == "right").then_some((cell, (x, y)));
+                self.spelling = None;
                 self.chrome.mouse("mousePressed", x, y, name, self.buttons, clicks, modifiers);
                 if self.bar.focused() {
                     self.bar.blur(&self.url);

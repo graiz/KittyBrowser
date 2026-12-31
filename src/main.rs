@@ -31,6 +31,7 @@ mod platform;
 mod scroll;
 mod secrets;
 mod skill;
+mod spelling;
 mod splash;
 mod term;
 mod trace;
