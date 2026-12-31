@@ -606,6 +606,14 @@ do, where the page can't see it or its binding. kb opens the menu only for a
 report that follows a right press of its own. Frames from other sites are
 separate targets kb doesn't attach to, so clicks there go unreported.
 
+The browser underlines misspelled words, but makes its suggestions in the
+menu it doesn't have here, and DevTools has no way to ask for them. On macOS
+kb asks the system's spell checker about the word clicked (`spelling.rs`),
+on a thread of its own, and the menu opens when it answers, a tenth to a
+quarter of a second later, or after a second without. A suggestion chosen is
+typed over the word: the page's script selects it, if it is still there, and
+the text goes in as typing does.
+
 Zoom (Ctrl+= and Ctrl+-) divides the CSS viewport by the zoom, so Chrome
 lays the page out narrower or wider, as a desktop browser does. Chrome's
 screencast renders at the launch scale whatever scale is asked for (both a

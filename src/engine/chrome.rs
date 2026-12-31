@@ -139,20 +139,54 @@ const PASSKEY_HOOK: &str = r#"(() => {
 /// Headless Chrome has none, and DevTools has no event for it. The page's
 /// handlers have all run by the timeout; one that prevented the menu shows
 /// its own. With Alt held the page isn't told, so kb's menu always shows.
+///
+/// In a text field it reports the word clicked too, unless the field is a
+/// password's or turns spell checking off, and keeps `__kbSelectWord` to
+/// select that word for a suggestion to replace, if it is still there.
 const MENU_HOOK: &str = r#"addEventListener('contextmenu', e => {
   if (!e.isTrusted) return;
   if (e.altKey) e.stopImmediatePropagation();
   const path = e.composedPath().filter(n => n.nodeType === 1);
   const link = path.find(n => n.matches('a[href], area[href]') && typeof n.href === 'string');
   const image = path[0] && path[0].localName === 'img' ? path[0] : null;
+  const field = path[0] && path[0].matches('input, textarea') ? path[0] : null;
+  const editable = !!path[0] && (path[0].isContentEditable || (!!field && !field.readOnly && !field.disabled &&
+    (field.selectionStart !== null || /^(email|number)$/.test(field.type))));
+  const secret = !!field && field.type === 'password';
+  const wordAt = () => {
+    if (!editable || secret || !path[0].spellcheck) return null;
+    const chosen = getSelection(), node = field || chosen.anchorNode;
+    if (!node || (!field && (node.nodeType !== 3 || node !== chosen.focusNode))) return null;
+    const text = field ? field.value : node.data;
+    let start = field ? field.selectionStart : Math.min(chosen.anchorOffset, chosen.focusOffset);
+    let end = field ? field.selectionEnd : Math.max(chosen.anchorOffset, chosen.focusOffset);
+    if (start === null) return null;
+    const letter = /[\p{L}\p{M}'’]/u;
+    while (start > 0 && letter.test(text[start - 1])) start--;
+    while (end < text.length && letter.test(text[end])) end++;
+    while (start < end && /['’]/.test(text[start])) start++;
+    while (end > start && /['’]/.test(text[end - 1])) end--;
+    const word = text.slice(start, end);
+    return word.length < 60 && /^[\p{L}\p{M}'’]+$/u.test(word) ? {node, start, end, word} : null;
+  };
   setTimeout(() => {
     if (e.defaultPrevented) return;
+    const at = wordAt();
+    globalThis.__kbSelectWord = () => {
+      if (!at || !at.node.isConnected) return false;
+      if ((field ? field.value : at.node.data).slice(at.start, at.end) !== at.word) return false;
+      if (field) { field.focus(); field.setSelectionRange(at.start, at.end); }
+      else getSelection().setBaseAndExtent(at.node, at.start, at.node, at.end);
+      return true;
+    };
     __kbMenu(JSON.stringify({
       link: link ? link.href : '',
       linkText: link ? (link.innerText || '').replace(/\s+/g, ' ').trim() : '',
       image: image ? image.currentSrc || image.src : '',
       alt: image ? image.alt : '',
-      selection: String(getSelection()),
+      selection: secret ? '' : String(getSelection()),
+      editable,
+      word: at ? at.word : '',
       framed: window !== top,
     }));
   });
@@ -966,7 +1000,10 @@ impl Chrome {
             }
             "Runtime.bindingCalled" if params["name"] == "__kbPasskey" => Some(PageEvent::Passkey),
             "Runtime.bindingCalled" if params["name"] == "__kbMenu" => {
-                serde_json::from_str(params["payload"].as_str()?).ok().map(PageEvent::ContextMenu)
+                let mut said: Value = serde_json::from_str(params["payload"].as_str()?).ok()?;
+                // Where the script is, to ask it to select the word.
+                said["context"] = params["executionContextId"].take();
+                Some(PageEvent::ContextMenu(said))
             }
             "Page.screencastFrame" => {
                 // Chrome stops sending frames until each one is acknowledged.
@@ -1333,6 +1370,15 @@ impl Chrome {
 
     pub fn evaluate_value(&mut self, expression: &str) -> u64 {
         self.request("Runtime.evaluate", json!({"expression": expression, "returnByValue": true}))
+    }
+
+    /// Have `MENU_HOOK`, in the context it reported from, select the word
+    /// last right-clicked. The answer is whether it could.
+    pub fn select_word(&mut self, context: u64) -> u64 {
+        self.request(
+            "Runtime.evaluate",
+            json!({"expression": "__kbSelectWord()", "contextId": context, "returnByValue": true}),
+        )
     }
 
     /// How far the page was scrolled in the last frame, in CSS pixels.

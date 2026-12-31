@@ -15,6 +15,7 @@
 //! for what is under it: the page, a link, an image, or a link's image.
 
 use crate::keys::Action;
+use crate::term::drawable;
 use crate::term::input::{Key, KeyCode};
 use crate::ui::{self, Rect};
 use serde_json::Value;
@@ -47,6 +48,8 @@ pub enum Item {
     /// Quit kb, once it has asked.
     Quit,
     // The rest are only in the menu of a right-click.
+    /// Put this one of the suggestions in place of the word clicked.
+    Suggestion(usize),
     Back,
     Forward,
     Reload,
@@ -88,7 +91,8 @@ impl Item {
             Item::CopySelection => Some(Action::Copy),
             // The zoom row shows its buttons where the keys would go.
             Item::Zoom | Item::Ascii | Item::Kitty | Item::ViewSource | Item::Network => None,
-            Item::SearchSelection
+            Item::Suggestion(_)
+            | Item::SearchSelection
             | Item::CopyPage
             | Item::BrowsePage
             | Item::OpenLink
@@ -106,7 +110,7 @@ impl Item {
 }
 
 /// What a right-click was on. The text is the page's: it is copied, never
-/// drawn.
+/// drawn, but for the suggestions, which are the spell checker's.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Target {
     /// The page's address.
@@ -122,6 +126,14 @@ pub struct Target {
     pub framed: bool,
     /// Where, in the page's viewport.
     pub at: (f64, f64),
+    /// Whether it is somewhere to type.
+    pub editable: bool,
+    /// The word clicked there, empty if there is none or it isn't to be
+    /// checked, and what it may have been meant to be.
+    pub word: String,
+    pub suggestions: Vec<String>,
+    /// The JavaScript context the page's script answers in.
+    pub context: u64,
 }
 
 impl Target {
@@ -137,6 +149,10 @@ impl Target {
             selection: text("selection"),
             framed: said["framed"] == true,
             at,
+            editable: said["editable"] == true,
+            word: text("word"),
+            suggestions: Vec::new(),
+            context: said["context"].as_u64().unwrap_or(0),
         }
     }
 
@@ -285,8 +301,10 @@ impl Menu {
     pub fn context(target: &Target, browser: bool, at: (u16, u16)) -> Menu {
         let item = |shown: bool, item, label: &str| shown.then(|| Row::Item(item, label.to_owned()));
         let (link, image) = (!target.link.is_empty(), !target.image.is_empty());
-        let page = !link && !image && target.selection.is_empty();
+        let page = !link && !image && !target.editable && target.selection.is_empty();
+        let suggestion = |(n, word): (usize, &String)| item(true, Item::Suggestion(n), &drawable(word));
         let groups = [
+            target.suggestions.iter().enumerate().map(suggestion).collect(),
             vec![
                 item(!target.selection.is_empty(), Item::CopySelection, "Copy"),
                 item(!target.words().is_empty(), Item::SearchSelection, "Search the web"),
@@ -762,6 +780,17 @@ mod tests {
         let bare = Target { link_text: String::new(), ..on("https://b.test/", "") };
         assert_eq!(bare.copies(Item::LinkMarkdown).unwrap(), "[https://b.test/](https://b.test/)");
         assert_eq!(target.copies(Item::InspectHere), None);
+    }
+
+    #[test]
+    fn a_text_field_offers_suggestions_and_not_the_pages_items() {
+        let field = Target { editable: true, ..on("", "") };
+        let element = [Item::CopySelector, Item::InspectHere];
+        assert_eq!(Menu::context(&field, true, (5, 5)).items(), element);
+        let misspelled = Target { suggestions: vec!["receive".to_owned(), "re\x1blieve".to_owned()], ..field };
+        let menu = Menu::context(&misspelled, true, (5, 5));
+        assert_eq!(menu.items(), [&[Item::Suggestion(0), Item::Suggestion(1)][..], &element].concat());
+        assert_eq!(menu.rows[1], Row::Item(Item::Suggestion(1), "relieve".to_owned()));
     }
 
     #[test]

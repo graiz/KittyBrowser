@@ -11,7 +11,9 @@ Notable changes to kb. The format follows
   address, a link's text or either as Markdown, search the web for selected
   text, copy a selector, view source, or inspect the element. Sites with a
   menu of their own keep it; Alt+right-click shows kb's there too. A
-  right-click in a frame from another site doesn't open it yet.
+  right-click in a frame from another site doesn't open it yet. On a Mac, a
+  misspelled word in a text field offers suggestions to replace it with, from
+  the system's spell checker.
 - On macOS, Edge or Chrome opens from the Dock while kb is running. kb ran
   the browser's own app, and macOS took that headless copy for the app the
   user opens, so a click in the Dock went to a browser with no windows. kb
